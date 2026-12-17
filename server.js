@@ -20,10 +20,20 @@ const ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
 const SECURITY_HEADERS = {
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
-  'content-security-policy': "default-src 'self'; img-src 'self' data:; style-src 'self' https://fonts.googleapis.com; " +
-    "font-src https://fonts.gstatic.com; frame-ancestors 'none'",
+  'content-security-policy': "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; font-src 'self'; " +
+    "manifest-src 'self'; worker-src 'self'; connect-src 'self'; frame-ancestors 'none'",
 };
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
+/* Only files with one of these extensions are served; anything else under public/ stays private. */
+const TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2',
+  '.png': 'image/png',
+};
+const IMMUTABLE = /^\/(fonts|icons)\//; // fingerprint-free but never edited in place: rename to change
 
 const MSG = {
   notFound: 'That page does not exist.',
@@ -115,6 +125,28 @@ function openDatabase(dataDir) {
   };
 }
 
+/* Walks public/ once and maps each servable URL path ("/fonts/x.woff2") to its file. Requests are only ever
+   looked up in this map, so no part of a URL is joined onto a filesystem path. Dotfiles, symlinks and
+   unknown extensions are left out. */
+function buildStaticMap(publicDir) {
+  const map = new Map();
+  const walk = (dir, prefix) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full, prefix + e.name + '/');
+      else if (e.isFile() && TYPES[path.extname(e.name)]) map.set(prefix + e.name, full);
+    }
+  };
+  walk(publicDir, '/');
+  return map;
+}
+
+/* Rows saved by older versions lack newer fields; every state read from the database goes through here. */
+const readState = row => Alip.normalize(JSON.parse(row.state));
+
 /* Options: dataDir (required), publicDir, trustProxy, pingMs, rate ({create:[max, ms], ops:[max, ms]}).
    Returns an http.Server that is not listening yet; call server.stop() to end streams and close the database. */
 function createServer(options = {}) {
@@ -127,11 +159,8 @@ function createServer(options = {}) {
   const streams = new Map(); // trip id -> Set of SSE responses
   let closed = false;
 
-  const staticFiles = {
-    '/shared.js': path.join(__dirname, 'shared.js'),
-    '/app.js': path.join(publicDir, 'app.js'),
-    '/app.css': path.join(publicDir, 'app.css'),
-  };
+  const staticFiles = buildStaticMap(publicDir);
+  staticFiles.set('/shared.js', path.join(__dirname, 'shared.js'));
 
   function clientIp(req) {
     if (trustProxy) {
@@ -158,7 +187,6 @@ function createServer(options = {}) {
     if (res.writableLength > SLOW_CLIENT_BYTES) return res.destroy();
     res.write(chunk);
   }
-  // row.state is already JSON text, so events are built without re-serialising the state.
   const stateEvent = (version, stateJson) => `data: {"version":${version},"state":${stateJson}}\n\n`;
 
   function broadcast(id, version, stateJson) {
@@ -213,7 +241,7 @@ function createServer(options = {}) {
     const row = loadTrip(id);
     const owner = isOwner(req, row);
     // Parsing the stored JSON gives a fresh copy (same effect as structuredClone): nothing is saved unless every op succeeds.
-    const state = JSON.parse(row.state);
+    const state = readState(row);
     for (const op of ops) {
       let err;
       try { err = Alip.applyOp(state, op, owner); } catch { err = { code: 'invalid', message: 'That change could not be read.' }; }
@@ -239,7 +267,7 @@ function createServer(options = {}) {
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
     });
-    res.write(stateEvent(row.version, row.state));
+    res.write(stateEvent(row.version, JSON.stringify(readState(row))));
     req.on('close', () => {
       set.delete(res);
       if (!set.size && streams.get(id) === set) streams.delete(id);
@@ -265,7 +293,7 @@ function createServer(options = {}) {
     }
     if (req.method === 'GET') {
       const row = loadTrip(id);
-      return sendJson(res, 200, { version: row.version, state: JSON.parse(row.state), owner: isOwner(req, row) });
+      return sendJson(res, 200, { version: row.version, state: readState(row), owner: isOwner(req, row) });
     }
     if (req.method === 'DELETE') {
       const row = loadTrip(id);
@@ -279,15 +307,17 @@ function createServer(options = {}) {
   }
 
   /* ---------- static ---------- */
-  // Only an exact whitelist is served; the raw path is never decoded or joined onto a directory.
+  // Only paths in the startup map are served; the raw path is never decoded or joined onto a directory.
   async function serveStatic(req, res, p) {
     if (req.method !== 'GET' && req.method !== 'HEAD') throw httpError(405, MSG.method);
-    const file = (p === '/' || /^\/t\/[a-z0-9]{1,32}\/?$/.test(p)) ? path.join(publicDir, 'index.html') : staticFiles[p];
+    const shell = p === '/' || /^\/t\/[a-z0-9]{1,32}\/?$/.test(p);
+    const file = shell ? path.join(publicDir, 'index.html') : staticFiles.get(p);
     if (!file) throw httpError(404, MSG.notFound);
     let body;
     try { body = await fs.promises.readFile(file); } catch { throw httpError(404, MSG.notFound); }
     const etag = '"' + crypto.createHash('sha1').update(body).digest('base64url').slice(0, 22) + '"';
-    const headers = { 'content-type': TYPES[path.extname(file)], 'cache-control': 'no-cache', etag };
+    const cache = !shell && IMMUTABLE.test(p) ? 'public, max-age=31536000, immutable' : 'no-cache';
+    const headers = { 'content-type': TYPES[path.extname(file)], 'cache-control': cache, etag };
     if (req.headers['if-none-match'] === etag) { res.writeHead(304, headers); return res.end(); }
     res.writeHead(200, Object.assign(headers, { 'content-length': body.length }));
     res.end(req.method === 'HEAD' ? undefined : body);

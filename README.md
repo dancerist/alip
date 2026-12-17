@@ -1,7 +1,7 @@
 # Alip
 
-Track what friends owe you across a trip. You make the trip, add meals and the menu, and share one link.
-Friends open it, tap their name and tally what they had. No sign-up, no accounts.
+Track what friends owe you across a trip. You make the trip, add expenses (meals, fares, tickets, stays,
+groceries), and share one link. Friends open it, tap their name and tally what they had. No sign-up, no accounts.
 
 No npm packages: it needs only Node 22.13 or newer (for the built-in `node:sqlite`).
 
@@ -22,6 +22,38 @@ Settings (environment variables):
 | `DATA_DIR` | `./data` | Folder for the database file `alip.db`. |
 | `TRUST_PROXY` | off | Set to `1` when running behind a proxy, so rate limits use the visitor's address from `x-forwarded-for`. |
 
+## Files
+
+| Path | What it is |
+|---|---|
+| `server.js` | The whole server. Serves every file under `public/` (the list is read once at start, so restart after adding files). |
+| `shared.js` | Money maths and the rules for every change, run by both the server and the browser. |
+| `public/` | The app: `index.html`, `app.js`, `app.css`, `fonts/`, `icons/`, `manifest.webmanifest` and `sw.js`. |
+| `tools/make-icons.js` | Draws the app icons. Not part of the running app. |
+
+Files in `public/fonts/` and `public/icons/` are cached by browsers for a year, so never change one in place:
+give a changed file a new name and update the references.
+
+### App icons
+
+The icons in `public/icons/` are drawn from the real font with Playwright. To redraw them after changing the mark:
+
+```sh
+node tools/make-icons.js     # needs Playwright and Chromium installed; the app itself does not
+```
+
+### Offline and "add to home screen"
+
+`public/sw.js` is a service worker that keeps the app shell (the page, `app.css`, `app.js`, `shared.js`, the fonts
+and the main icon) so Alip opens without a connection. Trip data under `/api/` always goes to the network.
+
+**When you change any shell file, bump `VERSION` in `public/sw.js`** (for example `alip-v1` to `alip-v2`).
+Browsers then fetch the new files and delete the old cache. The shell is fetched network first, so a changed
+`app.js` reaches people on their next visit anyway, but bumping the version keeps old copies from lingering.
+
+Service workers and the browser's install prompt only work over HTTPS (or on `localhost`). On a plain `http://`
+address the app still works, it just cannot be installed or opened offline.
+
 ## Run the tests
 
 ```sh
@@ -32,7 +64,7 @@ npm test             # or: node --test
 
 1. Push this folder to a Git repository Coolify can reach, then in Coolify add a new resource from it.
 2. Build pack: **Dockerfile**.
-3. Ports exposed: **3000**. Add your domain; Coolify's proxy handles HTTPS.
+3. Ports exposed: **3000**. Add your domain; Coolify's proxy handles HTTPS (needed for offline use and installing).
 4. Persistent storage: add a volume mounted at **`/data`**. Without it every redeploy wipes all trips.
 5. Environment variables: add **`TRUST_PROXY=1`**. Coolify's proxy sits in front of the app, so without this
    every visitor looks like the same address and they would share one rate limit.
