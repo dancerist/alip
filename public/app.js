@@ -106,6 +106,7 @@ const toastEl = document.getElementById('toast');
 let page = 'home';      // 'home' or 'trip'
 let cur = null;         // the open trip's sync session
 let ui = freshUi();
+let qrState = { msg: '', bad: false, busy: false };
 let toastTimer = 0, copyText = '', creating = false, newFriends = [];
 function freshUi(){
   return { view: 'people', person: null, mealId: null, pid: null, edit: false, adding: false, chip: false, chipPid: null,
@@ -704,7 +705,8 @@ function viewTrip(s){
   <section class="card pad"><h2>Where friends send money</h2><p class="muted small">Friends see these on their tab, and they go into your reminders.</p>
     <div class="grid2"><label class="f" for="gc-name">GCash name<input type="text" id="gc-name" data-ch="gcashName" maxlength="80" value="${esc(g.name || '')}" autocomplete="name"></label>
     <label class="f" for="gc-num">GCash number<input type="text" inputmode="tel" id="gc-num" data-ch="gcashNumber" maxlength="80" value="${esc(g.number || '')}" autocomplete="tel"></label></div>
-    ${qr}<label class="btn file-btn" for="gc-qr">${qr ? 'Replace the GCash QR code' : 'Add your GCash QR code'}<input type="file" class="sr" id="gc-qr" accept="image/*" data-ch="qrFile"></label></section>
+    ${qr}${qrState.msg ? `<p class="small ${qrState.bad ? 'bad' : (qrState.busy ? 'muted' : 'ok')}" id="qr-status" role="status">${esc(qrState.msg)}</p>` : ''}
+    <label class="btn file-btn" for="gc-qr">${qrState.busy ? 'Reading the picture' : qr ? 'Replace the GCash QR code' : 'Add your GCash QR code'}<input type="file" class="sr" id="gc-qr" accept="image/*" data-ch="qrFile"></label></section>
   ${themeCard()}
   ${installCard()}
   <section class="card pad"><h2>Other trips</h2>
@@ -927,21 +929,25 @@ async function share(text, done){
 }
 
 /* ---------- GCash QR picture ---------- */
-function readImage(file){
-  return new Promise((resolve, reject) => {
-    const fr = new FileReader();
-    fr.onerror = reject;
-    fr.onload = () => { const img = new Image(); img.onload = () => resolve(img); img.onerror = reject; img.src = fr.result; };
-    fr.readAsDataURL(file);
-  });
+/* Read a picked picture into something a canvas can draw. Tries the modern decoder first (it also turns photos
+   the right way up), then an <img> from a blob address, then an <img> from a data address. */
+function imgFrom(src){ return new Promise((resolve, reject) => { const img = new Image(); img.onload = () => resolve(img); img.onerror = () => reject(new Error('decode')); img.src = src; }); }
+async function readImage(file){
+  if (window.createImageBitmap){ try { const b = await createImageBitmap(file); if (b && b.width) return { src: b, w: b.width, h: b.height }; } catch (e) {} }
+  if (window.URL && URL.createObjectURL){
+    const u = URL.createObjectURL(file);
+    try { const img = await imgFrom(u); return { src: img, w: img.naturalWidth, h: img.naturalHeight }; } catch (e) {} finally { setTimeout(() => URL.revokeObjectURL(u), 4000); }
+  }
+  const data = await new Promise((resolve, reject) => { const fr = new FileReader(); fr.onerror = reject; fr.onload = () => resolve(fr.result); fr.readAsDataURL(file); });
+  const img = await imgFrom(data); return { src: img, w: img.naturalWidth, h: img.naturalHeight };
 }
 async function qrFromFile(file){
   const img = await readImage(file);
   for (const [size, q] of [[640, 0.8], [480, 0.7], [360, 0.6]]){
-    const k = Math.min(1, size / Math.max(img.naturalWidth, img.naturalHeight));
-    const w = Math.max(1, Math.round(img.naturalWidth * k)), h = Math.max(1, Math.round(img.naturalHeight * k));
+    const k = Math.min(1, size / Math.max(img.w, img.h));
+    const w = Math.max(1, Math.round(img.w * k)), h = Math.max(1, Math.round(img.h * k));
     const c = document.createElement('canvas'); c.width = w; c.height = h;
-    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(img, 0, 0, w, h);
+    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(img.src, 0, 0, w, h);
     const url = c.toDataURL('image/jpeg', q);
     if (url.length <= A.LIMITS.qr && QR_OK.test(url)) return url;
   }
@@ -1085,7 +1091,7 @@ const acts = {
     if (dispatch({ type: 'claim', id: uid(), pid: me, amount: t.balance, method: d.method === 'cash' ? 'cash' : 'gcash', at: new Date().toISOString() })) toast(`${payerName(s)} gets a note to check.`);
   },
   claimCancel(d){ dispatch({ type: 'claimCancel', id: d.id }); },
-  qrDel(){ dispatch({ type: 'gcash', qr: '' }); },
+  qrDel(){ qrState = { msg: '', bad: false, busy: false }; dispatch({ type: 'gcash', qr: '' }); },
   qrBig(){ ui.qrBig = !ui.qrBig; },
   remindAll(){ share(remindAllText(S()), 'Copied the reminder.'); return 'async'; },
   remindOne(d){ const p = S().people.find(x => x.id === d.pid); if (p) share(remindOneText(S(), p), `Copied the reminder for ${p.name}.`); return 'async'; },
@@ -1122,13 +1128,16 @@ const changes = {
   gcashName(d, v){ dispatch({ type: 'gcash', name: v.trim() }); },
   gcashNumber(d, v){ dispatch({ type: 'gcash', number: v.trim() }); },
   async qrFile(d, v, el){
+    pointerDown = false;   // a phone's photo picker can swallow the finger-up event
     const f = el.files && el.files[0]; if (!f) return;
-    if (!/^image\//.test(f.type)){ toast('That file is not a picture.'); scheduleRender(); return; }
+    const say = (msg, bad, busy) => { qrState = { msg, bad: !!bad, busy: !!busy }; render(); };
+    if (f.type && !/^image\//.test(f.type)) return say('That file is not a picture. Choose a screenshot or photo of your QR code.', true);
+    say('Reading the picture.', false, true);
     let url = '';
-    try { url = await qrFromFile(f); } catch (e) { toast('That picture could not be opened.'); scheduleRender(); return; }
-    if (!url) toast('That picture is too large. Try a smaller one.');
-    else if (dispatch({ type: 'gcash', qr: url })) toast('Saved your GCash QR code.');
-    scheduleRender();
+    try { url = await qrFromFile(f); } catch (e) { return say('That picture could not be opened. Take a screenshot of your QR code and choose that.', true); }
+    if (!url) return say('That picture is too large to save. Crop it to just the QR code and try again.', true);
+    if (dispatch({ type: 'gcash', qr: url })) say('Saved. Friends now see this on their tab.', false);
+    else say('That picture could not be saved. Try again.', true);
   },
 };
 
@@ -1157,6 +1166,8 @@ app.addEventListener('focusout', () => setTimeout(() => { if (needsRender && !po
 addEventListener('pointerdown', () => { pointerDown = true; }, true);
 const up = () => setTimeout(() => { pointerDown = false; if (forceRender || (needsRender && !typing())) render(); }, 0);
 addEventListener('pointerup', up, true); addEventListener('pointercancel', up, true);
+const unstick = () => { if (pointerDown){ pointerDown = false; if (forceRender || needsRender) render(); } };
+document.addEventListener('visibilitychange', unstick); addEventListener('focus', unstick); addEventListener('pageshow', unstick);
 
 /* ---------- offline shell ---------- */
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')){
