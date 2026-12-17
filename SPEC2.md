@@ -98,3 +98,11 @@ that already exists. Toast says what happened ("Copied the reminder.").
 ## Compatibility
 The live site has real trips. A browser may run the old app.js against the new server for a moment, and old stored
 states must load: nothing in the API paths or existing op shapes changes.
+
+## Someone chipped in (added after a real case)
+The payer was short on a fare and a friend covered part of it. That is a payment from that friend, so it comes off
+their tab. On every expense screen (owner only) add an action "Someone chipped in": pick a person, enter the amount,
+and it sends `payAdd` with method `cash` and `note: "Chipped in for <expense name>"`. Payments with a note show the note
+instead of "Cash" in the owner's person detail and on the friend's tab. If a payment takes someone below zero, their
+row and their tab say "<Payer> owes you ₱X" (friend) / "You owe <name> ₱X" (owner) in ballpen blue, and they are left
+out of the "friends owe you" count and total.

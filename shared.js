@@ -135,7 +135,7 @@
                          personAdd {id,name}  personName {pid,name}  personDel {pid}
                          mealAdd {id,name,at}  mealSet {meal,name?,at?,mode?,extra?,paid?,evenTotal?,evenAmong?}  mealDel {meal}
                          itemAdd {meal,id,name,price}  itemSet {meal,item,name?,price?,shared?}  itemDel {meal,item}
-                         payAdd {id,pid,amount,method,at}  payDel {id}
+                         payAdd {id,pid,amount,method,at,note?}  payDel {id}
                          claimConfirm {id}  claimDismiss {id}
        A meal is any expense: mealAdd also takes kind? and mode?; mealSet also takes kind?, headPrice?, custom? {pid: amount}.
        A claim is a friend saying "I have sent it": claim {id,pid,amount,method,at} (one open claim per person, a new one
@@ -256,7 +256,8 @@
         if (op.method !== 'gcash' && op.method !== 'cash') return bad();
         if (typeof op.at !== 'string' || op.at.length > 40) return bad();
         if (state.payments.length >= LIMITS.payments) return bad('This trip has too many payments.');
-        state.payments.push({ id: op.id, personId: op.pid, amount: op.amount, method: op.method, at: op.at }); return null;
+        if (has('note') && !softText(op.note)) return bad();
+        state.payments.push({ id: op.id, personId: op.pid, amount: op.amount, method: op.method, at: op.at, note: has('note') ? op.note.trim() : '' }); return null;
       case 'payDel':
         state.payments = state.payments.filter(p => p.id !== op.id); return null;
       case 'claim':
