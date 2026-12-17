@@ -138,8 +138,8 @@ body:not(.on-surface) .top .pill{background:var(--surface)}
 /* ---------- fields ---------- */
 .f{display:flex;flex-direction:column;gap:6px;font-size:14px;font-weight:600;color:var(--muted);min-width:0}
 .f>label{color:var(--muted)}
-input[type=text],input[type=date],textarea{width:100%;min-height:48px;border:2px solid var(--line);border-radius:14px;background:var(--surface);padding:10px 14px;font-size:17px;font-weight:500;color:var(--ink)}
-input[type=text]:focus,input[type=date]:focus,textarea:focus{border-color:var(--pen);outline:none}
+input[type=text],input[type=date],input[type=email],input[type=password],textarea{width:100%;min-height:48px;border:2px solid var(--line);border-radius:14px;background:var(--surface);padding:10px 14px;font-size:17px;font-weight:500;color:var(--ink)}
+input[type=text]:focus,input[type=date]:focus,input[type=email]:focus,input[type=password]:focus,textarea:focus{border-color:var(--pen);outline:none}
 input::placeholder,textarea::placeholder{color:var(--muted);opacity:.85}
 textarea{min-height:140px;resize:vertical;font-size:15px}
 .title-in{border-width:0 0 2px!important;border-radius:0!important;padding:0!important;font-size:20px!important;font-weight:700!important;background:none!important}
@@ -382,6 +382,14 @@ select:focus-visible{border-color:var(--pen);outline:none}
 .install-h{display:flex;align-items:center;gap:12px}
 .steps{margin:6px 0 0;padding-left:22px;display:flex;flex-direction:column;gap:4px}
 .copybox textarea{font-weight:400}
+
+/* ---------- account ---------- */
+.wrap{overflow-wrap:anywhere}
+.acct-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 4px;font-size:15px;min-width:0}
+.acct-who{min-width:0;overflow-wrap:anywhere}
+.acct-row .link{flex-shrink:0}
+.pwform{display:flex;flex-direction:column;gap:12px;padding-top:12px;border-top:1px solid var(--line)}
+.top .pill .ic{stroke-width:2.4}
 
 /* ---------- toast ---------- */
 .toast{position:fixed;left:50%;bottom:calc(112px + env(safe-area-inset-bottom));transform:translate(-50%,8px);background:var(--btn);color:var(--on-btn);padding:12px 18px;border-radius:999px;font-weight:600;font-size:15px;max-width:calc(100% - 32px);width:max-content;text-align:center;z-index:9;opacity:0;pointer-events:none}

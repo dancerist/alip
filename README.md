@@ -1,7 +1,8 @@
 # Alip
 
 Track what friends owe you across a trip. You make the trip, add expenses (meals, fares, tickets, stays,
-groceries), and share one link. Friends open it, tap their name and tally what they had. No sign-up, no accounts.
+groceries), and share one link. Friends open it, tap their name and tally what they had. Friends never sign up;
+the payer can make an account to keep their trips (see Accounts below).
 
 No npm packages: it needs only Node 22.13 or newer (for the built-in `node:sqlite`).
 
@@ -91,3 +92,44 @@ Or stop the app and copy `alip.db` together with any `alip.db-wal` and `alip.db-
 To restore, stop the app, put the copy back as `/data/alip.db` (removing any old `-wal` and `-shm` files) and start it.
 
 Each trip's owner key is stored only as a hash, so a backup does not reveal the owner links.
+
+## Accounts
+
+The payer can make an account (email and password) so their trips and owner rights come back on any device.
+Friends never need one, and the owner link (`#k=`) still works without an account.
+
+What is stored, all in the same `alip.db`:
+
+- `users`: the email (trimmed, lowercased) and the password as an scrypt hash with its own random salt
+  (`scrypt$N$r$p$salt$hash`). The password itself is never stored or logged.
+- `sessions`: one row per signed-in browser, holding only the sha256 of the session token, the user and an expiry
+  (180 days). The token itself lives only in the browser's cookie.
+- `trips.owner_user_id`: which account a trip belongs to (empty for trips nobody has saved to an account).
+  Older databases get this column added automatically on start.
+
+The cookie is `alip_s`, `HttpOnly; SameSite=Lax; Path=/`, and gets `Secure` when the request came over HTTPS.
+**In production serve the app over HTTPS only and keep `TRUST_PROXY=1`** behind Coolify's proxy, so the server can see
+the request was HTTPS and mark the cookie `Secure`. Over plain `http://` the cookie, and the password on sign in,
+travel unencrypted. The proxy must pass the browser's `Host` header through unchanged (Coolify's does): changes
+sent from a page whose address differs from `Host` are refused as coming from another site.
+
+Backups need nothing new: accounts and sessions are in `alip.db`, so the backup steps above cover them.
+Restoring an old backup also restores the sessions from that time.
+
+To remove an account by hand (for example when someone asks to be deleted), stop the app or use the
+`docker exec ... node -e` form above, then run these with the email in question:
+
+```sql
+-- the trips stay (friends' links keep working); they are just no longer tied to an account
+UPDATE trips SET owner_user_id = NULL WHERE owner_user_id = (SELECT id FROM users WHERE email = 'someone@example.com');
+DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = 'someone@example.com');
+DELETE FROM users WHERE email = 'someone@example.com';
+```
+
+To delete their trips as well, run `DELETE FROM trips WHERE owner_user_id = (SELECT id FROM users WHERE email = '...')`
+before the last two lines instead of the `UPDATE`. To sign someone out everywhere, run only the `sessions` line.
+With the Docker image (no sqlite3 binary inside), run each statement through Node, for example:
+
+```sh
+docker exec <container> node -e "new (require('node:sqlite').DatabaseSync)('/data/alip.db').prepare('DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = ?)').run(process.argv[1])" someone@example.com
+```

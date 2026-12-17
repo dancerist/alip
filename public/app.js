@@ -100,6 +100,66 @@ function getMe(id){ try { return localStorage.getItem('alip-me-' + id) || ''; } 
 function setMe(id, pid){ try { if (pid) localStorage.setItem('alip-me-' + id, pid); else localStorage.removeItem('alip-me-' + id); } catch (e) {} }
 function flag(k, v){ try { if (v === undefined) return localStorage.getItem(k) === '1'; if (v) localStorage.setItem(k, '1'); else localStorage.removeItem(k); } catch (e) {} return false; }
 
+/* ---------- the payer's account ----------
+   Only the email and the account's trip list are kept, in memory. The session is an HttpOnly cookie the
+   browser sends by itself. Passwords never go to localStorage, the address, data-keep snapshots or the console:
+   while a password field is on screen its text lives in `pw` (so a re-render does not wipe it) and is cleared
+   after a successful submit or when the screen goes. */
+let account = null;          // {email} when signed in
+let acctTrips = [];          // [{id, name, updatedAt}] owned by the account, newest first
+let meStatus = 'loading';    // 'loading' | 'ok' | 'error'
+let meSeq = 0;
+let authEpoch = 0;           // goes up on every sign in and sign out, so an open trip reloads its owner flag
+let acctUi = { mode: 'signin', busy: false, err: '' };
+let pwUi = { open: false, busy: false, err: '' };
+let showPw = false, acctPushed = false;
+const pw = { acct: '', cur: '', next: '' };
+const PW_FIELDS = { 'acct-pass': 'acct', 'pw-cur': 'cur', 'pw-new': 'next' };
+function clearAcctPw(){ pw.acct = ''; acctUi.err = ''; acctUi.busy = false; showPw = false; }
+function clearChangePw(){ pw.cur = ''; pw.next = ''; pwUi = { open: false, busy: false, err: '' }; showPw = false; }
+async function postJson(url, body, headers){
+  let res = null, d = {};
+  try {
+    res = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, headers || {}), body: JSON.stringify(body || {}) });
+    d = res.status === 204 ? {} : (await res.json().catch(() => ({})) || {});
+  } catch (e) { res = null; }
+  return { res, d };
+}
+async function loadMe(){
+  const seq = ++meSeq;
+  let res = null, d = null;
+  try { res = await fetch('/api/me', { cache: 'no-store', credentials: 'same-origin' }); d = await res.json().catch(() => null); } catch (e) { res = null; }
+  if (seq !== meSeq) return account;
+  if (res && res.ok && d && typeof d === 'object'){
+    account = d.user && typeof d.user.email === 'string' ? { email: d.user.email } : null;
+    acctTrips = account && Array.isArray(d.trips) ? d.trips.filter(t => t && ID_OK.test(t.id)).map(t => ({ id: t.id, name: String(t.name || ''), updatedAt: t.updatedAt })) : [];
+    meStatus = 'ok';
+  } else if (meStatus === 'loading') meStatus = 'error';
+  scheduleRender();
+  if (cur) maybeClaim(cur);
+  return account;
+}
+/* Trips for "Your trips": the account's first, then the ones this browser remembers, no duplicates. */
+function tripList(){
+  const seen = new Set(), out = [];
+  if (account) acctTrips.forEach(t => { if (seen.has(t.id)) return; seen.add(t.id); out.push({ id: t.id, name: t.name, sub: 'In your account' }); });
+  loadTrips().forEach(t => {
+    if (seen.has(t.id)) return; seen.add(t.id);
+    out.push({ id: t.id, name: t.name, sub: t.key ? 'You started this' : t.acct ? 'In your account' : 'A friend\'s trip' });
+  });
+  return out;
+}
+const tripRow = (t, idp) => `<li><a class="xrow" id="${idp}-${esc(t.id)}" href="/t/${esc(t.id)}" data-link>
+  <span class="kicon k-trip" aria-hidden="true">${esc(initial(t.name || 'Trip'))}</span>
+  <span class="xrow-t"><span class="xrow-n">${esc(t.name || 'Trip')}</span><span class="xrow-s">${esc(t.sub)}</span></span>${icon('chev', 20, 'chev')}</a></li>`;
+/* A trip this browser owns by key, opened while signed in and not in any account yet, joins the account quietly. */
+async function maybeClaim(T){
+  if (!T || T.claimTried || T.closed || T.dead || T.status !== 'ok' || !account || !T.owner || !T.key || T.account !== 'none') return;
+  T.claimTried = true;
+  const { res } = await postJson(api(T) + '/claim', {}, { 'x-alip-key': T.key });
+  if (res && res.ok){ T.account = 'mine'; loadMe(); paint(T); }
+}
+
 /* ---------- app state ---------- */
 const app = document.getElementById('app');
 const toastEl = document.getElementById('toast');
@@ -117,8 +177,15 @@ function freshUi(){
    server = last state the server confirmed. view = queued ops applied over a clone of it.
    Ops are absolute (qty n, among on/off, mealSet values), so applying one twice is harmless. */
 function session(id){
-  return { id, key: storedKey(id), status: 'loading', owner: false, server: null, version: -1, queue: [], inflight: false,
+  return { id, key: storedKey(id), status: 'loading', owner: false, account: '', epoch: authEpoch, claimTried: false, server: null, version: -1, queue: [], inflight: false,
     retryDelay: 0, retryTimer: 0, saveErr: false, liveDown: false, es: null, esTimer: 0, view: null, closed: false, dead: false };
+}
+/* The server's `owner` flag is the only test for the owner view: a saved key alone is not enough (the banner
+   below says so) and a signed-in account that owns the trip is enough without a key. */
+function setAccess(T, d){
+  T.owner = !!d.owner;
+  T.account = ['mine', 'other', 'none'].includes(d.account) ? d.account : '';
+  if (T.owner && !T.key) rememberTrip(T.id, { acct: true });
 }
 const api = T => '/api/trips/' + encodeURIComponent(T.id);
 function hdr(T, json){ const h = {}; if (json) h['content-type'] = 'application/json'; if (T.key) h['x-alip-key'] = T.key; return h; }
@@ -139,11 +206,12 @@ async function load(T){
   if (T.closed) return;
   if (res && res.status === 404){ T.status = 'missing'; return paint(T); }
   if (!res || !res.ok || !d || !d.state){ T.status = 'error'; return paint(T); }
-  T.owner = !!d.owner;
+  setAccess(T, d);
   setServer(T, d.version, d.state);
   T.status = 'ok';
   readHash(T);
   listen(T); paint(T);
+  maybeClaim(T);
 }
 function listen(T){
   if (T.closed || T.dead || !window.EventSource) return;
@@ -166,7 +234,7 @@ async function recheck(T){
   try {
     const res = await fetch(api(T), { headers: hdr(T), cache: 'no-store' });
     if (res.status === 404) return gone(T);
-    if (res.ok){ const d = await res.json(); setServer(T, d.version, d.state); paint(T); }
+    if (res.ok){ const d = await res.json(); if (T.closed || T.dead) return; setAccess(T, d); T.view = null; setServer(T, d.version, d.state); paint(T); }
   } catch (e) {}
   listen(T);
 }
@@ -179,6 +247,7 @@ function closeTrip(){
   const T = cur; if (!T) return;
   T.closed = true; if (T.es) T.es.close(); clearTimeout(T.esTimer);
   cur = null; // a session with unsaved ops keeps sending them in the background
+  clearChangePw();
 }
 function dispatch(ops){
   const T = cur; if (!T || T.status !== 'ok') return false;
@@ -234,7 +303,7 @@ function hashFor(){
 }
 function readHash(T){
   const raw = location.hash.slice(1);
-  if (/^(k|me)=/.test(raw)) return;
+  if (/^(k|me)=/.test(raw) || raw === 'account') return;
   let [v, sub] = raw.split('/');
   v = { who: 'people', meals: 'expenses' }[v] || v;
   const vs = views(T);
@@ -259,13 +328,24 @@ function takeHash(id){
   }
   return '';
 }
+/* "#account" (sign in or create an account) sits on top of whatever path it was opened from: "/" or a trip.
+   An open trip stays connected underneath, and closing the screen goes back to it. It is matched exactly, so it
+   never meets the "#k=" / "#me=" handling or a section hash. */
+const ACCOUNT_HASH = '#account';
 function route(){
   const m = location.pathname.match(TRIP_PATH);
+  if (location.hash === ACCOUNT_HASH){
+    if (page !== 'account'){ clearAcctPw(); window.scrollTo(0, 0); }
+    if (!m) closeTrip();
+    page = 'account'; render(); return;
+  }
+  if (page === 'account'){ clearAcctPw(); acctPushed = false; }
   if (!m){ closeTrip(); page = 'home'; ui = freshUi(); render(); return; }
   const id = m[1];
   const gotKey = takeHash(id);
   page = 'trip';
   if (gotKey && cur && cur.id === id && cur.key !== storedKey(id)) closeTrip();
+  if (cur && cur.id === id && cur.epoch !== authEpoch) closeTrip();
   if (!cur || cur.id !== id){ closeTrip(); ui = freshUi(); cur = session(id); load(cur); render(); return; }
   const wasSub = isSub();
   if (cur.status === 'ok') readHash(cur);
@@ -295,7 +375,7 @@ function goBack(){
   const v = ui.view === 'add' ? 'people' : ui.view;
   setTab(v);
 }
-function resetTransient(){ ui.chip = false; ui.chipPid = null; ui.confirm = null; ui.edit = false; ui.adding = false; ui.qrBig = false; copyText = ''; }
+function resetTransient(){ ui.chip = false; ui.chipPid = null; ui.confirm = null; ui.edit = false; ui.adding = false; ui.qrBig = false; copyText = ''; clearChangePw(); }
 
 /* ---------- shared pieces ---------- */
 function banners(T){
@@ -418,15 +498,19 @@ function installHash(){
 
 /* ---------- home ---------- */
 function viewHome(){
-  const list = loadTrips();
-  const trips = list.length ? `<section class="sect"><h2 class="sect-h">Your trips</h2><ul class="card list">${list.map(t => `<li><a class="xrow" id="trip-${esc(t.id)}" href="/t/${esc(t.id)}" data-link>
-      <span class="kicon k-trip" aria-hidden="true">${esc(initial(t.name || 'Trip'))}</span>
-      <span class="xrow-t"><span class="xrow-n">${esc(t.name || 'Trip')}</span><span class="xrow-s">${t.key ? 'You started this' : 'A friend\'s trip'}</span></span>${icon('chev', 20, 'chev')}</a></li>`).join('')}</ul></section>` : '';
+  const list = tripList();
+  const trips = list.length ? `<section class="sect"><h2 class="sect-h">Your trips</h2><ul class="card list" id="your-trips">${list.map(t => tripRow(t, 'trip')).join('')}</ul></section>` : '';
   const chips = newFriends.map((n, i) => `<li class="fchip"><span>${esc(n)}</span><button class="fchip-x" id="nf-x-${i}" data-act="dropFriend" data-i="${i}" aria-label="Remove ${esc(n)}">${icon('close', 16)}</button></li>`).join('');
+  const acctRow = account ? `<section class="acct-row" id="acct-row"><span class="acct-who"><span class="muted">Signed in as</span> <strong id="acct-email-shown">${esc(account.email)}</strong></span>
+    <button class="link" id="sign-out" data-act="signOut">Sign out</button></section>` : '';
+  const keepCard = !account && meStatus === 'ok' ? `<section class="card pad" id="keep-card"><h2>Keep your trips safe</h2>
+    <p class="muted">Your trips live in this browser for now. With an account you get them back after clearing it or on a new phone.</p>
+    <div class="btn-row"><button class="btn main" id="home-signup" data-act="openAccount" data-mode="signup">Create an account</button><button class="btn" id="home-signin" data-act="openAccount" data-mode="signin">Sign in</button></div></section>` : '';
   return `<div class="screen">
   <header class="top">${wordmark('span')}</header>
   <main class="stack">
-  ${list.length ? trips : ''}
+  ${acctRow}
+  ${trips}
   <section class="intro">
     <h1 class="h1">${list.length ? 'Start a new list.' : 'Start a list for your outing.'}</h1>
     <p class="muted lead">You pay, your friends pay you back. Alip keeps count of who had what.</p>
@@ -441,6 +525,7 @@ function viewHome(){
       <span class="hint">You can add more people later.</span></div>
     <button class="btn main big" id="create-trip" data-act="createTrip" ${creating ? 'disabled' : ''}>${creating ? 'Starting the list' : 'Start the list'}</button>
   </section>
+  ${keepCard}
   </main></div>`;
 }
 
@@ -690,13 +775,16 @@ function viewTrip(s){
   }).join('');
   const removing = s.people.find(p => ui.confirm === 'person:' + p.id);
   const qr = g.qr && QR_OK.test(g.qr) ? `<div class="qr-row"><img class="qr" src="${esc(g.qr)}" alt="Your GCash QR code"><button class="btn quiet danger" id="qr-del" data-act="qrDel">Remove the QR code</button></div>` : '';
-  const others = loadTrips().filter(t => t.id !== T.id);
+  const others = tripList().filter(t => t.id !== T.id);
+  const ownerLink = T.key ? `<p class="muted small">Your owner link is for your other devices. Anyone with it can change everything.</p>
+    <button class="btn" id="copy-owner" data-act="copyOwnerLink">Copy your owner link</button>`
+    : `<p class="muted small" id="owner-by-account">To change this trip on another phone, sign in there with ${account ? esc(account.email) : 'your account'}.</p>`;
   return { cls: '', html: `${topOwner(s)}<main class="stack">${copyBox()}
   <section class="intro"><h1 class="h1">Trip</h1></section>
+  ${accountCard(T)}
   <section class="card pad"><h2>Share this trip</h2><p class="muted">Friends open this link, tap their name and fill in what they had.</p>
     <button class="btn main" id="copy-link" data-act="copyLink">${icon('copy', 20)}Copy the link for your friends</button>
-    <p class="muted small">Your owner link is for your other devices. Anyone with it can change everything.</p>
-    <button class="btn" id="copy-owner" data-act="copyOwnerLink">Copy your owner link</button></section>
+    ${ownerLink}</section>
   <section class="card pad"><label class="f" for="trip-name">Name of the trip<input type="text" class="title-in" id="trip-name" data-ch="tripName" maxlength="80" value="${esc(s.name)}"></label></section>
   <section class="card pad"><h2>Who is on the trip</h2>${removing ? `<p class="bad small">Removing ${esc(removing.name)} also removes what they had and their payments.</p>` : ''}
     <ul class="tlist">${people}</ul>
@@ -710,11 +798,133 @@ function viewTrip(s){
   ${themeCard()}
   ${installCard()}
   <section class="card pad"><h2>Other trips</h2>
-    ${others.length ? `<ul class="list inset">${others.map(t => `<li><a class="xrow" id="sw-${esc(t.id)}" href="/t/${esc(t.id)}" data-link><span class="kicon k-trip" aria-hidden="true">${esc(initial(t.name || 'Trip'))}</span><span class="xrow-t"><span class="xrow-n">${esc(t.name || 'Trip')}</span><span class="xrow-s">${t.key ? 'You started this' : 'A friend\'s trip'}</span></span>${icon('chev', 20, 'chev')}</a></li>`).join('')}</ul>` : ''}
+    ${others.length ? `<ul class="list inset">${others.map(t => tripRow(t, 'sw')).join('')}</ul>` : ''}
     <a class="btn" id="new-trip" href="/" data-link>Start a new trip</a></section>
   <div class="center">${ui.confirm === 'trip' ? `<div class="btn-row center"><button class="btn danger" id="del-trip-yes" data-act="delTrip">Delete ${esc(s.name)} for good</button><button class="btn" id="del-trip-no" data-act="cancelConfirm">Keep it</button></div>`
     : `<button class="btn quiet danger" id="del-trip" data-act="askConfirm" data-what="trip">Delete this trip</button>`}</div>
   </main>`, tabs: true };
+}
+
+/* ---------- account: trip settings card and the #account screen ---------- */
+function pwInput(id, label, ac, hint){
+  return `<div class="f"><label for="${id}">${label}</label><input type="${showPw ? 'text' : 'password'}" id="${id}" name="${ac}" autocomplete="${ac}" maxlength="200" autocapitalize="off" autocorrect="off" spellcheck="false"${hint ? ` aria-describedby="${id}-hint"` : ''}>
+    ${hint ? `<span class="hint" id="${id}-hint">${hint}</span>` : ''}</div>`;
+}
+const showToggle = id => `<label class="check" for="${id}"><input type="checkbox" id="${id}" data-ch="showPass"${showPw ? ' checked' : ''}> Show password</label>`;
+/* Owner only (viewTrip is never shown to a friend). */
+function accountCard(T){
+  if (!account){
+    if (meStatus !== 'ok' || !T.key) return '';
+    return `<section class="card pad" id="keep-trip"><h2>Sign in so you never lose this trip</h2>
+      <p class="muted">Right now this trip is yours only in this browser. With an account you can open it as the owner on any phone, even after clearing the browser.</p>
+      <div class="btn-row"><button class="btn main" id="keep-signup" data-act="openAccount" data-mode="signup">Create an account</button><button class="btn" id="keep-signin" data-act="openAccount" data-mode="signin">Sign in</button></div></section>`;
+  }
+  const email = esc(account.email);
+  let head;
+  if (T.account === 'mine') head = `<h2 class="wrap" id="saved-to">Saved to ${email}</h2><p class="muted">Sign in with this email on any phone to open this trip as the owner.</p>`;
+  else if (T.account === 'other') head = `<h2>Saved to another account</h2><p class="muted wrap">You are signed in as ${email}. This trip belongs to a different account, so it is not in your list.</p>`;
+  else head = `<h2 class="wrap">Signed in as ${email}</h2>`;
+  const form = pwUi.open ? `<form class="pwform" id="pw-form" novalidate>
+      <input type="email" name="username" autocomplete="username" value="${email}" hidden>
+      <h3>Change password</h3>
+      ${pwInput('pw-cur', 'Current password', 'current-password')}
+      ${pwInput('pw-new', 'New password', 'new-password', 'At least 8 characters.')}
+      ${showToggle('pw-show')}
+      <div class="btn-row"><button type="submit" class="btn main" id="pw-save"${pwUi.busy ? ' disabled' : ''}>${pwUi.busy ? 'Changing your password' : 'Change password'}</button><button type="button" class="btn" id="pw-cancel" data-act="pwClose">Cancel</button></div>
+      ${pwUi.err ? `<p class="bad small" id="pw-err" role="alert">${esc(pwUi.err)}</p>` : ''}</form>` : '';
+  return `<section class="card pad" id="acct-card">${head}${form}
+    <div class="btn-row">${pwUi.open ? '' : `<button class="btn" id="pw-open" data-act="pwOpen">Change password</button>`}<button class="btn" id="trip-sign-out" data-act="signOut">Sign out</button></div></section>`;
+}
+function viewAccount(){
+  const fromTrip = TRIP_PATH.test(location.pathname);
+  const top = `<header class="top">${wordmark('a')}<button class="pill" id="acct-back" data-act="acctBack">${icon('back', 18)}${fromTrip ? 'Back to the trip' : 'Back'}</button></header>`;
+  if (account) return { cls: '', html: `${top}<main class="stack"><section class="intro"><h1 class="h1">You are signed in.</h1><p class="muted lead wrap">As ${esc(account.email)}.</p></section>
+    <div class="btn-row"><button class="btn main" id="acct-done" data-act="acctBack">Done</button><button class="btn" id="acct-sign-out" data-act="signOut">Sign out</button></div></main>` };
+  const up = acctUi.mode === 'signup', busy = acctUi.busy;
+  return { cls: '', html: `${top}<main class="stack">
+    <section class="intro"><h1 class="h1">${up ? 'Create your account.' : 'Welcome back.'}</h1>
+      <p class="muted lead">${up ? 'Your trips stay yours after you clear this browser or change phones.' : 'Sign in to get your trips back on this phone.'}</p></section>
+    <div class="seg" role="group" aria-label="Sign in or create an account">
+      <button type="button" id="acct-mode-signin" data-act="acctMode" data-mode="signin" aria-pressed="${!up}">Sign in</button>
+      <button type="button" id="acct-mode-signup" data-act="acctMode" data-mode="signup" aria-pressed="${up}">Create an account</button></div>
+    <form class="card pad form" id="acct-form" novalidate>
+      <label class="f" for="acct-email">Email<input type="email" id="acct-email" name="email" data-keep autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" maxlength="254" placeholder="you@example.com"></label>
+      ${pwInput('acct-pass', 'Password', up ? 'new-password' : 'current-password', up ? 'At least 8 characters.' : '')}
+      ${showToggle('acct-show')}
+      <button type="submit" class="btn main big" id="acct-submit"${busy ? ' disabled' : ''}>${busy ? (up ? 'Creating your account' : 'Signing in') : (up ? 'Create account' : 'Sign in')}</button>
+      ${acctUi.err ? `<p class="bad small" id="acct-err" role="alert">${esc(acctUi.err)}</p>` : ''}
+    </form>
+    <p class="muted small center-t">Friends never need an account. They open your trips from the link.</p>
+    </main>` };
+}
+function focusId(id){ const el = document.getElementById(id); if (el) el.focus(); }
+/* Back to where #account was opened from: the trip or the start page. */
+function leaveAccount(){
+  if (acctPushed){ acctPushed = false; history.back(); return; }
+  history.replaceState(null, '', TRIP_PATH.test(location.pathname) ? location.pathname + '#trip' : '/');
+  route();
+}
+/* After signing in or creating an account: every trip this browser owns by key joins the account. */
+async function claimSaved(){
+  await loadMe();
+  const have = new Set(acctTrips.map(t => t.id));
+  let n = 0;
+  for (const t of loadTrips()){
+    if (!KEY_OK.test(t.key || '') || have.has(t.id)) continue;
+    const { res } = await postJson('/api/trips/' + encodeURIComponent(t.id) + '/claim', {}, { 'x-alip-key': t.key });
+    if (res && res.ok) n++;   // 404 (deleted) and 409 (another account's) are skipped
+  }
+  await loadMe();
+  return n;
+}
+async function submitAccount(){
+  if (acctUi.busy || account) return;
+  const up = acctUi.mode === 'signup';
+  const emailEl = document.getElementById('acct-email'), passEl = document.getElementById('acct-pass');
+  const email = emailEl ? emailEl.value.trim() : '';
+  if (passEl) pw.acct = passEl.value;
+  if (!email){ acctUi.err = 'Enter your email.'; render(); return focusId('acct-email'); }
+  if (!pw.acct){ acctUi.err = 'Enter your password.'; render(); return focusId('acct-pass'); }
+  acctUi.busy = true; acctUi.err = ''; render();
+  const { res, d } = await postJson('/api/auth/' + (up ? 'signup' : 'login'), { email, password: pw.acct });
+  if (!res || !res.ok || !d.user){
+    acctUi.busy = false;
+    acctUi.err = !res ? NET_ERR : (d.error || (up ? 'The account could not be created. Try again.' : 'That did not work. Try again.'));
+    if (page === 'account'){ render(); focusId('acct-pass'); }
+    return;
+  }
+  pw.acct = ''; const p2 = document.getElementById('acct-pass'); if (p2) p2.value = '';
+  account = { email: String(d.user.email || email) }; authEpoch++;
+  const n = await claimSaved();
+  acctUi.busy = false;
+  if (page === 'account') leaveAccount(); else route();
+  if (n) toast(`Saved ${plural(n, 'trip', 'trips')} to your account.`);
+}
+async function submitPassword(){
+  if (pwUi.busy || !account) return;
+  const c = document.getElementById('pw-cur'), n = document.getElementById('pw-new');
+  if (c) pw.cur = c.value; if (n) pw.next = n.value;
+  if (!pw.cur){ pwUi.err = 'Enter your current password.'; render(); return focusId('pw-cur'); }
+  if (!pw.next){ pwUi.err = 'Enter a new password.'; render(); return focusId('pw-new'); }
+  pwUi.busy = true; pwUi.err = ''; render();
+  const { res, d } = await postJson('/api/auth/password', { current: pw.cur, password: pw.next });
+  pwUi.busy = false;
+  if (!res || !res.ok){ pwUi.err = !res ? NET_ERR : (d.error || 'The password could not be changed. Try again.'); render(); return; }
+  clearChangePw(); render(); toast('Changed your password.');
+}
+let signingOut = false;
+async function signOut(){
+  if (signingOut) return;
+  signingOut = true;
+  const { res } = await postJson('/api/auth/logout', {});
+  signingOut = false;
+  if (!res || !res.ok){ toast(!res ? NET_ERR : 'Could not sign out. Try again.'); return; }
+  account = null; acctTrips = []; authEpoch++; clearChangePw();
+  // Trips listed here only because the account owned them leave with it; trips this browser holds a key for stay.
+  saveTrips(loadTrips().filter(t => t.key || !t.acct));
+  if (page === 'account') leaveAccount(); else route();
+  toast('Signed out.');
+  loadMe();
 }
 
 /* ---------- friend ---------- */
@@ -802,6 +1012,7 @@ function viewFriendMeal(s, m, me){
 
 /* ---------- render ---------- */
 function screen(){
+  if (page === 'account') return viewAccount();
   if (page !== 'trip') return { cls: 'on-ground', html: viewHome() };
   const T = cur, home = `<a class="btn main" id="go-home" href="/" data-link>Go to the start page</a>`;
   const msg = (h, p, extra) => ({ cls: '', html: `<header class="top">${wordmark('a')}</header><main class="stack"><section class="intro"><h1 class="h1">${h}</h1>${p ? `<p class="muted lead">${p}</p>` : ''}</section>${extra || ''}</main>` });
@@ -858,6 +1069,8 @@ function render(){
     if (el.dataset.def != null && k.v === k.def) continue;
     el.value = k.v;
   }
+  // Password fields are rebuilt from memory, never from a snapshot of the page.
+  for (const id in PW_FIELDS){ const el = document.getElementById(id); if (el) el.value = pw[PW_FIELDS[id]]; }
   app.querySelectorAll('[data-w]').forEach(el => { el.style.width = el.dataset.w + '%'; });
   if (fid){ const el = document.getElementById(fid); if (el){ el.focus({ preventScroll: true }); if (sel) try { el.setSelectionRange(sel[0], sel[1]); } catch (e) {} } }
   if (window.scrollY !== y) window.scrollTo(0, y);
@@ -994,6 +1207,8 @@ const acts = {
     closeTrip(); ui = freshUi(); page = 'trip';
     const T = cur = session(d.id);
     T.key = d.key; T.owner = true; T.status = 'ok'; setServer(T, d.version, d.state); listen(T);
+    // Signed in: the server already put the new trip in the account.
+    T.account = account ? 'mine' : 'none'; if (account) loadMe();
     render(); window.scrollTo(0, 0);
     return 'async';
   },
@@ -1106,6 +1321,16 @@ const acts = {
   setTheme(d){ try { if (d.theme) localStorage.setItem('alip-theme', d.theme); else localStorage.removeItem('alip-theme'); } catch (e) {} applyTheme(); },
   installHow(){ ui.installOpen = true; },
   installClose(){ flag('alip-install-closed', true); ui.installOpen = false; },
+  openAccount(d){
+    acctUi.mode = d.mode === 'signup' ? 'signup' : 'signin';
+    history.pushState(null, '', location.pathname + ACCOUNT_HASH); acctPushed = true;
+    route(); return 'async';
+  },
+  acctMode(d){ acctUi.mode = d.mode === 'signup' ? 'signup' : 'signin'; acctUi.err = ''; },
+  acctBack(){ leaveAccount(); return 'async'; },
+  signOut(){ signOut(); return 'async'; },
+  pwOpen(){ pwUi = { open: true, busy: false, err: '' }; setTimeout(() => focusId('pw-cur'), 0); },
+  pwClose(){ clearChangePw(); },
 };
 const changes = {
   mealName(d, v){ dispatch({ type: 'mealSet', meal: ui.mealId, name: v.trim() || 'Expense' }); },
@@ -1123,6 +1348,7 @@ const changes = {
     dispatch({ type: 'mealSet', meal: m.id, custom: c });
   },
   banker(d, v){ if (v) dispatch({ type: 'banker', pid: v }); },
+  showPass(d, v, el){ showPw = !!el.checked; },
   tripName(d, v){ if (v.trim()) dispatch({ type: 'trip', name: v.trim() }); },
   personName(d, v){ if (v.trim()) dispatch({ type: 'personName', pid: d.pid, name: v.trim() }); },
   gcashName(d, v){ dispatch({ type: 'gcash', name: v.trim() }); },
@@ -1162,6 +1388,12 @@ app.addEventListener('keydown', e => {
   // Enter in a field that saves on change commits it, the same as leaving the field.
   if (e.target.matches('input[data-ch]:not([type=file])')){ e.preventDefault(); e.target.blur(); }
 });
+app.addEventListener('input', e => { const k = PW_FIELDS[e.target.id]; if (k) pw[k] = e.target.value; });
+app.addEventListener('submit', e => {
+  e.preventDefault();
+  if (e.target.id === 'acct-form') submitAccount();
+  else if (e.target.id === 'pw-form') submitPassword();
+});
 app.addEventListener('focusout', () => setTimeout(() => { if (needsRender && !pointerDown && !typing()) render(); }, 0));
 addEventListener('pointerdown', () => { pointerDown = true; }, true);
 const up = () => setTimeout(() => { pointerDown = false; if (forceRender || (needsRender && !typing())) render(); }, 0);
@@ -1175,5 +1407,6 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
 }
 
 applyTheme();
+loadMe();
 route();
 })();

@@ -13,9 +13,23 @@ const DRAIN_CAP = 4 * 1024 * 1024; // past this we stop reading and drop the con
 const MAX_OPS = 20;
 const MAX_STREAMS_PER_TRIP = 50;
 const SLOW_CLIENT_BYTES = 4 * 1024 * 1024; // an SSE client this far behind is disconnected
-const DEFAULT_RATE = { create: [20, 60 * 60 * 1000], ops: [600, 5 * 60 * 1000] };
+const HOUR = 60 * 60 * 1000;
+const DEFAULT_RATE = {
+  create: [20, HOUR], ops: [600, 5 * 60 * 1000],
+  login: [10, 15 * 60 * 1000], loginEmail: [10, 15 * 60 * 1000], signup: [5, HOUR], password: [5, HOUR],
+};
 const TRIP_ID = /^[a-z0-9]{16}$/;
 const OWNER_KEY = /^[a-z0-9]{24}$/;
+/* Accounts. Passwords: scrypt, parameters recorded in each stored hash so they can change later.
+   Tests may pass a lower work factor through createServer({scrypt}); nothing else can change it. */
+const DEFAULT_SCRYPT = { N: 65536, r: 8, p: 2 };
+const SCRYPT_KEYLEN = 64;
+const SCRYPT_SALT_BYTES = 16;
+const MAX_HASHES_IN_FLIGHT = 2;
+const SESSION_COOKIE = 'alip_s';
+const SESSION_SECONDS = 15552000; // 180 days
+const SESSION_TOKEN = /^[A-Za-z0-9_-]{43}$/; // 32 random bytes, base64url
+const EMAIL_SHAPE = /^[^\s@\x00-\x1f\x7f]+@[^\s@\x00-\x1f\x7f]+\.[^\s@\x00-\x1f\x7f]+$/;
 const ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
 const SECURITY_HEADERS = {
   'x-content-type-options': 'nosniff',
@@ -48,6 +62,16 @@ const MSG = {
   tooManyStreams: 'Too many people have this trip open right now. Try again soon.',
   conflict: 'Someone else changed this trip at the same moment. Try again.',
   server: 'Something went wrong on our side. Try again.',
+  badEmail: 'Enter a real email address.',
+  badPassword: 'Use a password of 8 to 200 characters.',
+  emailTaken: 'That email already has an account. Sign in instead.',
+  loginFailed: 'That email and password do not match.',
+  signIn: 'Sign in first.',
+  wrongPassword: 'Your current password is not right.',
+  tooManyTries: 'Too many tries. Wait a few minutes and try again.',
+  otherSite: 'That request came from another site.',
+  otherAccount: 'This trip already belongs to another account.',
+  needKey: 'You need this trip\'s owner link to save it to your account.',
 };
 
 /* crypto.randomInt is unbiased, so every character is uniform over [a-z0-9]. */
@@ -79,6 +103,79 @@ function rateLimiter(max, windowMs) {
     },
   };
 }
+
+/* ---------- accounts: helpers ---------- */
+const sha256 = value => crypto.createHash('sha256').update(value).digest();
+
+/* Byte-for-byte comparison of two secrets (or their hashes) in constant time. */
+function sameBytes(a, b) {
+  return Buffer.isBuffer(a) && Buffer.isBuffer(b) && a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
+}
+
+/* Runs at most `max` of the given async jobs at once; the rest wait in order. */
+function limitConcurrency(max) {
+  let active = 0;
+  const waiting = [];
+  const next = () => {
+    while (active < max && waiting.length) {
+      const job = waiting.shift();
+      active++;
+      Promise.resolve().then(job.fn).then(job.resolve, job.reject).finally(() => { active--; next(); });
+    }
+  };
+  return fn => new Promise((resolve, reject) => { waiting.push({ fn, resolve, reject }); next(); });
+}
+
+/* Accepts only parameters this server is willing to run: a corrupt or hostile record cannot ask for gigabytes. */
+function checkScryptParams(params) {
+  const { N, r, p } = params || {};
+  const ok = Number.isInteger(N) && N >= 2 && N <= 2 ** 20 && (N & (N - 1)) === 0 &&
+    Number.isInteger(r) && r >= 1 && r <= 32 && Number.isInteger(p) && p >= 1 && p <= 16 && 128 * N * r <= 256 * 1024 * 1024;
+  return ok ? { N, r, p } : null;
+}
+// OpenSSL needs 128*r*(N+2) bytes for V plus 128*r*p for B; twice 128*N*r covers both with room to spare.
+const scryptMaxmem = ({ N, r }) => 256 * N * r;
+
+function scryptRaw(password, salt, keylen, params) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(Buffer.from(password, 'utf8'), salt, keylen, { N: params.N, r: params.r, p: params.p, maxmem: scryptMaxmem(params) },
+      (err, key) => err ? reject(err) : resolve(key));
+  });
+}
+
+/* "scrypt$N$r$p$<saltB64>$<hashB64>" -> {params, salt, hash}, or null when the record is not one we can verify. */
+function parsePasswordRecord(record) {
+  if (typeof record !== 'string') return null;
+  const parts = record.split('$');
+  if (parts.length !== 6 || parts[0] !== 'scrypt' || !parts.slice(1, 4).every(x => /^[1-9][0-9]{0,7}$/.test(x))) return null;
+  const params = checkScryptParams({ N: Number(parts[1]), r: Number(parts[2]), p: Number(parts[3]) });
+  const b64 = /^[A-Za-z0-9+/]+={0,2}$/;
+  if (!params || !b64.test(parts[4]) || !b64.test(parts[5])) return null;
+  const salt = Buffer.from(parts[4], 'base64'), hash = Buffer.from(parts[5], 'base64');
+  if (salt.length < 8 || hash.length < 16 || hash.length > 128) return null;
+  return { params, salt, hash };
+}
+
+/* Splits a Cookie header without trusting it: no decoding, junk pairs skipped, the first alip_s wins. */
+function sessionTokenFrom(req) {
+  const header = req.headers.cookie;
+  if (typeof header !== 'string' || header.length > 8192) return null;
+  for (const pair of header.split(';')) {
+    const eq = pair.indexOf('=');
+    if (eq === -1 || pair.slice(0, eq).trim() !== SESSION_COOKIE) continue;
+    let value = pair.slice(eq + 1).trim();
+    if (value.length >= 2 && value[0] === '"' && value[value.length - 1] === '"') value = value.slice(1, -1);
+    return SESSION_TOKEN.test(value) ? value : null;
+  }
+  return null;
+}
+
+function normalizeEmail(value) {
+  if (typeof value !== 'string') return null;
+  const email = value.trim().toLowerCase();
+  return email.length >= 3 && email.length <= 254 && EMAIL_SHAPE.test(email) ? email : null;
+}
+const passwordOk = value => typeof value === 'string' && value.length >= 8 && value.length <= 200;
 
 function sendJson(res, status, body) {
   if (res.headersSent) return res.destroy();
@@ -115,13 +212,35 @@ function openDatabase(dataDir) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
   db.exec(`CREATE TABLE IF NOT EXISTS trips (
     id TEXT PRIMARY KEY, key_hash TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, created_at TEXT NOT NULL)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)`);
+  // Databases made by earlier versions have no owner column: add it once.
+  const columns = db.prepare('PRAGMA table_info(trips)').all().map(c => c.name);
+  if (!columns.includes('owner_user_id')) db.exec('ALTER TABLE trips ADD COLUMN owner_user_id TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS trips_owner ON trips (owner_user_id)');
+  db.exec('CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id)');
   return {
     db,
-    get: db.prepare('SELECT id, key_hash, state, version FROM trips WHERE id = ?'),
+    get: db.prepare('SELECT id, key_hash, state, version, owner_user_id FROM trips WHERE id = ?'),
     exists: db.prepare('SELECT 1 FROM trips WHERE id = ?'),
-    insert: db.prepare('INSERT INTO trips (id, key_hash, state, version, updated_at) VALUES (?, ?, ?, ?, ?)'),
+    insert: db.prepare('INSERT INTO trips (id, key_hash, state, version, updated_at, owner_user_id) VALUES (?, ?, ?, ?, ?, ?)'),
     update: db.prepare('UPDATE trips SET state = ?, version = ?, updated_at = ? WHERE id = ? AND version = ?'),
     remove: db.prepare('DELETE FROM trips WHERE id = ?'),
+    claim: db.prepare('UPDATE trips SET owner_user_id = ? WHERE id = ? AND owner_user_id IS NULL'),
+    ownedTrips: db.prepare(`SELECT id, json_extract(state, '$.name') AS name, updated_at FROM trips
+      WHERE owner_user_id = ? ORDER BY updated_at DESC, id`),
+    userByEmail: db.prepare('SELECT id, email, pass FROM users WHERE email = ?'),
+    userById: db.prepare('SELECT id, email, pass FROM users WHERE id = ?'),
+    insertUser: db.prepare('INSERT INTO users (id, email, pass, created_at) VALUES (?, ?, ?, ?)'),
+    setPassword: db.prepare('UPDATE users SET pass = ? WHERE id = ?'),
+    session: db.prepare(`SELECT s.token_hash, s.user_id, s.expires_at, u.email FROM sessions s
+      JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`),
+    insertSession: db.prepare('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)'),
+    deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
+    deleteOtherSessions: db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?'),
+    deleteExpiredSessions: db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?'),
   };
 }
 
@@ -147,14 +266,25 @@ function buildStaticMap(publicDir) {
 /* Rows saved by older versions lack newer fields; every state read from the database goes through here. */
 const readState = row => Alip.normalize(JSON.parse(row.state));
 
-/* Options: dataDir (required), publicDir, trustProxy, pingMs, rate ({create:[max, ms], ops:[max, ms]}).
+/* Options: dataDir (required), publicDir, trustProxy, pingMs,
+   rate ({create, ops, login, loginEmail, signup, password}: each [max, ms]),
+   scrypt ({N, r, p}: work factor for NEW password hashes; for tests only, defaults to the production values).
    Returns an http.Server that is not listening yet; call server.stop() to end streams and close the database. */
 function createServer(options = {}) {
   if (!options.dataDir) throw new Error('createServer needs a dataDir.');
   const publicDir = options.publicDir || path.join(__dirname, 'public');
   const trustProxy = !!options.trustProxy;
   const rate = Object.assign({}, DEFAULT_RATE, options.rate);
-  const limits = { create: rateLimiter(...rate.create), ops: rateLimiter(...rate.ops) };
+  const limits = {};
+  for (const name of Object.keys(DEFAULT_RATE)) limits[name] = rateLimiter(...rate[name]);
+  const scryptParams = checkScryptParams(Object.assign({}, DEFAULT_SCRYPT, options.scrypt));
+  if (!scryptParams) throw new Error('createServer got scrypt parameters it cannot use.');
+  const hashQueue = limitConcurrency(MAX_HASHES_IN_FLIGHT);
+  /* Checked against when an email has no account, so a miss costs the same scrypt as a wrong password. */
+  const dummyRecord = ['scrypt', scryptParams.N, scryptParams.r, scryptParams.p,
+    crypto.randomBytes(SCRYPT_SALT_BYTES).toString('base64'), crypto.randomBytes(SCRYPT_KEYLEN).toString('base64')].join('$');
+  const dummyParsed = parsePasswordRecord(dummyRecord);
+  const sessions = new WeakMap(); // request -> its session (or null), looked up once
   const store = openDatabase(options.dataDir);
   const streams = new Map(); // trip id -> Set of SSE responses
   let closed = false;
@@ -176,10 +306,163 @@ function createServer(options = {}) {
     return row;
   }
 
-  function isOwner(req, row) {
+  function keyMatches(req, row) {
     const key = req.headers['x-alip-key'];
     if (typeof key !== 'string' || !OWNER_KEY.test(key)) return false;
-    return crypto.timingSafeEqual(hashKey(key), Buffer.from(row.key_hash, 'hex'));
+    return sameBytes(hashKey(key), Buffer.from(String(row.key_hash), 'hex'));
+  }
+
+  /* ---------- accounts ---------- */
+  async function hashPassword(password) {
+    const salt = crypto.randomBytes(SCRYPT_SALT_BYTES);
+    const hash = await hashQueue(() => scryptRaw(password, salt, SCRYPT_KEYLEN, scryptParams));
+    return ['scrypt', scryptParams.N, scryptParams.r, scryptParams.p, salt.toString('base64'), hash.toString('base64')].join('$');
+  }
+
+  /* Always runs exactly one scrypt (with the record's own parameters). record null = no such account: the dummy
+     record is hashed instead so the answer takes as long, and the result is always false. */
+  async function verifyPassword(password, record) {
+    const parsed = record === null ? null : parsePasswordRecord(record);
+    const target = parsed || dummyParsed;
+    const got = await hashQueue(() => scryptRaw(password, target.salt, target.hash.length, target.params));
+    return parsed !== null && sameBytes(got, target.hash);
+  }
+
+  const isHttps = req => !!req.socket.encrypted ||
+    (trustProxy && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https');
+  const cookieTail = req => '; HttpOnly; SameSite=Lax; Path=/' + (isHttps(req) ? '; Secure' : '');
+
+  function startSession(req, res, userId) {
+    const old = sessionTokenFrom(req);
+    if (old) store.deleteSession.run(sha256(old).toString('hex')); // do not leave the previous session behind
+    const token = crypto.randomBytes(32).toString('base64url');
+    const now = Date.now();
+    store.insertSession.run(sha256(token).toString('hex'), userId, new Date(now).toISOString(),
+      new Date(now + SESSION_SECONDS * 1000).toISOString());
+    res.setHeader('set-cookie', `${SESSION_COOKIE}=${token}; Max-Age=${SESSION_SECONDS}${cookieTail(req)}`);
+  }
+
+  /* The signed-in user for this request, or null. Looked up once per request. Expired sessions are deleted here. */
+  function sessionOf(req) {
+    if (sessions.has(req)) return sessions.get(req);
+    let found = null;
+    const token = sessionTokenFrom(req);
+    if (token) {
+      const tokenHash = sha256(token);
+      const row = store.session.get(tokenHash.toString('hex'));
+      if (row && sameBytes(Buffer.from(String(row.token_hash), 'hex'), tokenHash)) {
+        const expires = Date.parse(row.expires_at);
+        if (Number.isFinite(expires) && expires > Date.now()) found = { userId: row.user_id, email: row.email, tokenHash: row.token_hash };
+        else store.deleteSession.run(row.token_hash);
+      }
+    }
+    sessions.set(req, found);
+    return found;
+  }
+
+  /* The one owner rule: the right key, or the session of the account the trip belongs to. */
+  function isOwner(req, row) {
+    if (keyMatches(req, row)) return true;
+    const s = row.owner_user_id ? sessionOf(req) : null;
+    return !!s && s.userId === row.owner_user_id;
+  }
+  function accountOf(req, row) {
+    if (!row.owner_user_id) return 'none';
+    const s = sessionOf(req);
+    return s && s.userId === row.owner_user_id ? 'mine' : 'other';
+  }
+
+  async function signup(req, res) {
+    if (!limits.signup.take(clientIp(req))) throw httpError(429, MSG.tooManyTries);
+    const body = await readJson(req);
+    const email = normalizeEmail(body.email);
+    if (!email) throw httpError(400, MSG.badEmail);
+    if (!passwordOk(body.password)) throw httpError(400, MSG.badPassword);
+    if (store.userByEmail.get(email)) throw httpError(409, MSG.emailTaken);
+    const pass = await hashPassword(body.password);
+    const id = randomId(16);
+    try {
+      store.insertUser.run(id, email, pass, new Date().toISOString());
+    } catch (err) {
+      if (store.userByEmail.get(email)) throw httpError(409, MSG.emailTaken); // two signups raced
+      throw err;
+    }
+    startSession(req, res, id);
+    sendJson(res, 201, { user: { email } });
+  }
+
+  async function login(req, res) {
+    if (!limits.login.take(clientIp(req))) throw httpError(429, MSG.tooManyTries);
+    const body = await readJson(req);
+    const email = normalizeEmail(body.email);
+    if (!email || !passwordOk(body.password)) throw httpError(401, MSG.loginFailed); // no account can match this
+    if (!limits.loginEmail.take(email)) throw httpError(429, MSG.tooManyTries);
+    const user = store.userByEmail.get(email);
+    const ok = await verifyPassword(body.password, user ? user.pass : null);
+    if (!user || !ok) throw httpError(401, MSG.loginFailed);
+    store.deleteExpiredSessions.run(user.id, new Date().toISOString());
+    startSession(req, res, user.id);
+    sendJson(res, 200, { user: { email: user.email } });
+  }
+
+  function logout(req, res) {
+    const token = sessionTokenFrom(req);
+    if (token) store.deleteSession.run(sha256(token).toString('hex'));
+    res.writeHead(204, { 'cache-control': 'no-store', 'set-cookie': `${SESSION_COOKIE}=; Max-Age=0${cookieTail(req)}` });
+    res.end();
+  }
+
+  async function changePassword(req, res) {
+    const s = sessionOf(req);
+    if (!s) throw httpError(401, MSG.signIn);
+    if (!limits.password.take(s.userId)) throw httpError(429, MSG.tooManyTries);
+    const body = await readJson(req);
+    if (!passwordOk(body.password)) throw httpError(400, MSG.badPassword);
+    // The caller is already signed in, so failing early on a malformed current password reveals nothing.
+    if (!passwordOk(body.current)) throw httpError(401, MSG.wrongPassword);
+    const user = store.userById.get(s.userId);
+    if (!user) throw httpError(401, MSG.signIn);
+    if (!(await verifyPassword(body.current, user.pass))) throw httpError(401, MSG.wrongPassword);
+    store.setPassword.run(await hashPassword(body.password), user.id);
+    store.deleteOtherSessions.run(user.id, s.tokenHash);
+    res.writeHead(204, { 'cache-control': 'no-store' });
+    res.end();
+  }
+
+  function me(req, res) {
+    const s = sessionOf(req);
+    if (!s) return sendJson(res, 200, { user: null, trips: [] });
+    const trips = store.ownedTrips.all(s.userId).map(t => {
+      const at = Number(t.updated_at);
+      return { id: t.id, name: typeof t.name === 'string' ? t.name : '', updatedAt: Number.isFinite(at) ? new Date(at).toISOString() : null };
+    });
+    sendJson(res, 200, { user: { email: s.email }, trips });
+  }
+
+  function claimTrip(req, res, id) {
+    const s = sessionOf(req);
+    if (!s) throw httpError(401, MSG.signIn);
+    const row = loadTrip(id);
+    if (!keyMatches(req, row)) throw httpError(403, MSG.needKey);
+    // Only ever fills an empty owner: a trip that belongs to another account can never be taken, key or not.
+    if (store.claim.run(s.userId, id).changes !== 1) {
+      const now = loadTrip(id);
+      if (now.owner_user_id !== s.userId) throw httpError(409, MSG.otherAccount);
+    }
+    sendJson(res, 200, { ok: true });
+  }
+
+  /* Non-GET API requests sent by a browser from another site are refused. Requests with no Origin pass. */
+  function sameOrigin(req) {
+    const origin = req.headers.origin;
+    if (origin === undefined) return true;
+    try {
+      const o = new URL(String(origin));
+      if (o.protocol !== 'http:' && o.protocol !== 'https:') return false;
+      const host = req.headers.host;
+      if (typeof host !== 'string' || !/^[A-Za-z0-9.\-]+(:[0-9]{1,5})?$|^\[[0-9A-Fa-f:.]+\](:[0-9]{1,5})?$/.test(host)) return false;
+      return new URL(o.protocol + '//' + host).host === o.host;
+    } catch { return false; }
   }
 
   /* ---------- SSE ---------- */
@@ -206,7 +489,7 @@ function createServer(options = {}) {
   const pingTimer = setInterval(() => {
     for (const set of streams.values()) for (const res of set) push(res, ': ping\n\n');
   }, options.pingMs || 25000);
-  const sweepTimer = setInterval(() => { limits.create.sweep(); limits.ops.sweep(); }, 60 * 1000);
+  const sweepTimer = setInterval(() => { for (const l of Object.values(limits)) l.sweep(); }, 60 * 1000);
   pingTimer.unref();
   sweepTimer.unref();
 
@@ -228,7 +511,8 @@ function createServer(options = {}) {
     let id;
     do id = randomId(16); while (store.exists.get(id));
     const key = randomId(24);
-    store.insert.run(id, hashKey(key).toString('hex'), JSON.stringify(result.state), 1, Date.now());
+    const s = sessionOf(req); // signed in: the trip belongs to the account as well as to the key
+    store.insert.run(id, hashKey(key).toString('hex'), JSON.stringify(result.state), 1, Date.now(), s ? s.userId : null);
     sendJson(res, 201, { id, key, version: 1, state: result.state });
   }
 
@@ -274,15 +558,30 @@ function createServer(options = {}) {
     });
   }
 
+  const AUTH = { '/api/auth/signup': signup, '/api/auth/login': login, '/api/auth/logout': logout, '/api/auth/password': changePassword };
+
   async function api(req, res, p) {
+    if (req.method !== 'GET' && !sameOrigin(req)) throw httpError(403, MSG.otherSite);
     if (p === '/api/trips') {
       if (req.method !== 'POST') throw httpError(405, MSG.method);
       return createTrip(req, res);
     }
-    const m = /^\/api\/trips\/([^/]+)(\/ops|\/events)?$/.exec(p);
+    if (Object.prototype.hasOwnProperty.call(AUTH, p)) {
+      if (req.method !== 'POST') throw httpError(405, MSG.method);
+      return AUTH[p](req, res);
+    }
+    if (p === '/api/me') {
+      if (req.method !== 'GET') throw httpError(405, MSG.method);
+      return me(req, res);
+    }
+    const m = /^\/api\/trips\/([^/]+)(\/ops|\/events|\/claim)?$/.exec(p);
     if (!m) throw httpError(404, MSG.notFound);
     const [, id, sub] = m;
     if (!TRIP_ID.test(id)) throw httpError(404, MSG.noTrip);
+    if (sub === '/claim') {
+      if (req.method !== 'POST') throw httpError(405, MSG.method);
+      return claimTrip(req, res, id);
+    }
     if (sub === '/ops') {
       if (req.method !== 'POST') throw httpError(405, MSG.method);
       return applyOps(req, res, id);
@@ -293,13 +592,13 @@ function createServer(options = {}) {
     }
     if (req.method === 'GET') {
       const row = loadTrip(id);
-      return sendJson(res, 200, { version: row.version, state: readState(row), owner: isOwner(req, row) });
+      return sendJson(res, 200, { version: row.version, state: readState(row), owner: isOwner(req, row), account: accountOf(req, row) });
     }
     if (req.method === 'DELETE') {
       const row = loadTrip(id);
       if (!isOwner(req, row)) throw httpError(403, MSG.ownerOnly);
       store.remove.run(id);
-      res.writeHead(204);
+      res.writeHead(204, { 'cache-control': 'no-store' });
       res.end();
       return endStreams(id, 'event: gone\ndata: {}\n\n');
     }
@@ -343,7 +642,8 @@ function createServer(options = {}) {
         if (err.status === 413) res.setHeader('connection', 'close');
         return sendJson(res, err.status, { error: err.message });
       }
-      console.error('Request failed:', err && err.message);
+      // Only the error's kind is logged: never its message, which could one day carry request data.
+      console.error('Request failed:', [err && err.name, err && err.code, err && err.errstr].filter(Boolean).join(' ') || 'unknown error');
       sendJson(res, 500, { error: MSG.server });
     });
   });
@@ -363,7 +663,8 @@ function createServer(options = {}) {
   return server;
 }
 
-module.exports = { createServer };
+/* _internal is for the tests only. */
+module.exports = { createServer, _internal: { limitConcurrency, sessionTokenFrom, parsePasswordRecord, DEFAULT_SCRYPT } };
 
 if (require.main === module) {
   const server = createServer({
