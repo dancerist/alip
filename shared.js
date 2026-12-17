@@ -250,7 +250,7 @@
         state.meals = state.meals.filter(x => x.id !== op.meal);
         /* Money already paid for a deleted expense stays on the person's tab as an ordinary payment. */
         state.payments.forEach(x => { if (x.meal === op.meal) delete x.meal; });
-        state.claims.forEach(x => { if (x.parts) x.parts = x.parts.filter(y => y.meal !== op.meal); });
+        /* An open claim keeps its parts: on confirm, a part whose expense is gone becomes an ordinary payment. */
         return null;
       case 'itemAdd':
         m = meal(op.meal); if (!m) return bad('That meal is no longer on the list.');

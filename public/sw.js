@@ -2,7 +2,7 @@
 /* Alip service worker: keeps the app shell so Alip opens without a connection.
    Bump VERSION whenever a file in SHELL changes name or is added or removed; old caches are deleted on activate.
    Trip data (/api/) is never cached or intercepted: it always goes straight to the network. */
-const VERSION = 'alip-v3';
+const VERSION = 'alip-v4';
 const SHELL = [
   '/',
   '/app.css',

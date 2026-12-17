@@ -150,3 +150,20 @@ test('per-expense payments: marked payments pay their expense, the rest pays the
   tab = A.tripTabs(st).bbbbbb;
   assert.equal(tab.balance, -15000); assert.equal(tab.credit, 15000); assert.ok(st.payments.every(p => p.meal !== 'day2aa'));
 });
+
+test('a claim keeps its full amount when one of its expenses is deleted before the owner confirms', () => {
+  const A = require('../shared.js');
+  const st = A.newTrip({ name: 'T', me: 'Nico', meId: 'aaaaaa', friends: [{ id: 'bbbbbb', name: 'Ana' }] }).state;
+  const ok = (op, own) => assert.equal(A.applyOp(st, op, own), null, JSON.stringify(op));
+  ok({ type: 'mealAdd', id: 'meal0a', name: 'One', at: '2026-12-17', kind: 'fare' }, true);
+  ok({ type: 'mealSet', meal: 'meal0a', evenTotal: 20000 }, true);
+  ok({ type: 'mealAdd', id: 'meal0b', name: 'Two', at: '2026-12-18', kind: 'fare' }, true);
+  ok({ type: 'mealSet', meal: 'meal0b', evenTotal: 30000 }, true);
+  ok({ type: 'claim', id: 'claim003', pid: 'bbbbbb', amount: 25000, method: 'gcash', at: 'x', parts: [{ meal: 'meal0a', amount: 10000 }, { meal: 'meal0b', amount: 15000 }] }, false);
+  ok({ type: 'mealDel', meal: 'meal0b' }, true);
+  ok({ type: 'claimConfirm', id: 'claim003' }, true);
+  const paid = st.payments.filter(p => p.personId === 'bbbbbb').reduce((a, p) => a + p.amount, 0);
+  assert.equal(paid, 25000);
+  const tab = A.tripTabs(st).bbbbbb;
+  assert.equal(tab.balance, -15000); assert.equal(tab.credit, 15000);
+});

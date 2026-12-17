@@ -258,6 +258,34 @@ textarea{min-height:140px;resize:vertical;font-size:16px}
 .payline small{display:block;font-size:13px;color:var(--muted)}
 .payline .num{font-weight:700}
 
+/* ---------- paying expense by expense ---------- */
+/* Where an expense stands on someone's tab: "Paid" with a check, or "₱X left" over "of ₱Y". */
+.st-paid{display:inline-flex;align-items:center;gap:4px;color:var(--paid);font-weight:700}
+.pcheck{display:inline-block;margin:0;vertical-align:0}
+.st-left{display:inline-flex;flex-direction:column;align-items:flex-end;line-height:1.15}
+.st-left small{font-size:13px;font-weight:500;color:var(--muted)}
+.xrow-a .st-paid{font-size:16px}
+/* A friend's unpaid row: a checkbox at the left (a 44px target whose box lines up with the list edge), then the row. */
+.list>li.pk{display:flex;align-items:center;border-bottom:1px solid var(--line)}
+.list>li.pk:last-child{border-bottom:0}
+.pk>.xrow{border-bottom:0;flex:1 1 auto;min-width:0}
+.tick{width:44px;height:44px;flex-shrink:0;margin-left:-11px;margin-right:-4px;display:inline-flex;align-items:center;justify-content:center;border-radius:12px;cursor:pointer}
+.tick input{width:22px;height:22px;margin:0;accent-color:var(--pen);cursor:pointer}
+.tick input:focus-visible{outline:3px solid var(--pen);outline-offset:2px;border-radius:4px}
+.pick-h{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 18px 0;min-height:44px}
+.pick-h .link{margin-right:-4px}
+.paycard #pick-rest strong{font-weight:700}
+/* Owner: "Mark paid" under an expense on a person's page, opening GCash / Cash / Cancel in place. */
+.mk{margin:8px 0 0 52px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mk-q{flex:1 0 100%;font-size:14px;font-weight:600;color:var(--muted);overflow-wrap:anywhere}
+.mk .btn.sm{min-width:72px}
+.blist>li:focus{outline:none}
+.blist>li:focus-visible{outline:3px solid var(--pen);outline-offset:4px;border-radius:12px}
+.claim-for{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+/* Owner, expense screen: "3 of 8 have paid this". */
+.paidso{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:12px 16px;border-radius:16px;background:var(--surface);font-size:15px}
+.paidso.all .strong{color:var(--paid)}
+
 /* ---------- kind picker ---------- */
 .kgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .kcard{min-height:168px;padding:16px;border-radius:22px;background:var(--surface);border:0;display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;color:var(--ink)}
@@ -420,7 +448,7 @@ button,a,input,select,textarea,label,summary{touch-action:manipulation}
 button,.btn,.tab,nav,.tabbar,.inkbar .btn,.xrow,.prow,.rowbtn,.icard,.pcard,.kcard,.sp,.wchip,.dash,.needs,.fab,.pill,.tog,.seg,.av,.kicon,.appicon,.wm{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 /* Pressed: a slight darkening at once; the scale is added below when motion is welcome. Release has no transition. */
 .btn:not(:disabled):active,.fab:active,.pill:not(.static):active,.pcard:active,.kcard:active,.icard-b:active,button.icard:active,.wchip:active,.dash:active,.tog:active,.minus:active,.qr-btn:active,.needs:active,.seg button:active{filter:brightness(.93)}
-.xrow:active,.prow:active,.rowbtn:active,.tab:active,.icon-btn:not(:disabled):active,.link:not(:disabled):active,.sp:active,.fchip-x:active{background-color:var(--soft)}
+.xrow:active,.prow:active,.rowbtn:active,.tab:active,.icon-btn:not(:disabled):active,.link:not(:disabled):active,.sp:active,.fchip-x:active,.tick:active{background-color:var(--soft)}
 .btn.is-copied .ic{stroke-width:2.6}
 .cents{font-size:.55em;vertical-align:.57em;letter-spacing:-.01em;line-height:0;margin-left:.02em}
 .drawcheck{display:inline-block;vertical-align:-3px;margin-right:6px}
