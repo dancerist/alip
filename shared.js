@@ -1,0 +1,224 @@
+/* Alip shared logic: the money maths and the one reducer that both the server and the browser run.
+   Loaded by Node (module.exports) and by the browser (window.Alip). Amounts are integer centavos. */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.Alip = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  const LIMITS = { people: 40, meals: 200, items: 60, payments: 1000, text: 80, qty: 99, money: 100000000, qr: 280000 };
+  const ID = /^[a-z0-9]{6,16}$/;
+  const DATE = /^\d{4}-\d{2}-\d{2}$/;
+  const FRIEND_OPS = ['qty', 'none', 'among'];
+
+  /* ---------- money ---------- */
+  function splitEven(total, ids) {
+    const n = ids.length, out = {};
+    if (!n) return out;
+    const base = Math.floor(total / n);
+    let rem = total - base * n;
+    ids.forEach(id => { out[id] = base + (rem > 0 ? 1 : 0); rem--; });
+    return out;
+  }
+  function spread(extra, subs) {
+    const ids = Object.keys(subs).filter(i => subs[i] > 0);
+    const sum = ids.reduce((a, i) => a + subs[i], 0), out = {};
+    if (!sum || !extra) return out;
+    let used = 0;
+    const fr = ids.map(i => { const x = extra * subs[i] / sum, f = Math.floor(x); out[i] = f; used += f; return [i, x - f]; })
+      .sort((a, b) => b[1] - a[1]);
+    let rem = extra - used;
+    for (const [i] of fr) { if (rem <= 0) break; out[i]++; rem--; }
+    return out;
+  }
+  /* What each person owes for one meal. Returns { per: {pid: {lines, sub, extra, total}}, total, unassigned }. */
+  function mealShares(meal, people) {
+    const ids = people.map(p => p.id), per = {};
+    ids.forEach(i => per[i] = { lines: [], sub: 0, extra: 0, total: 0 });
+    let unassigned = 0;
+    if (meal.mode === 'even') {
+      const among = (meal.evenAmong && meal.evenAmong.length ? meal.evenAmong : ids).filter(i => per[i]);
+      const s = splitEven(meal.evenTotal || 0, among);
+      among.forEach(i => { per[i].sub = s[i]; if (s[i]) per[i].lines.push({ name: 'Even split', share: among.length, amount: s[i] }); });
+    } else {
+      for (const it of meal.items || []) {
+        const price = it.price || 0;
+        if (it.shared) {
+          const among = (it.among || []).filter(i => per[i]);
+          if (!among.length) { unassigned += price; continue; }
+          const s = splitEven(price, among);
+          among.forEach(i => { per[i].sub += s[i]; per[i].lines.push({ name: it.name, share: among.length, amount: s[i] }); });
+        } else {
+          ids.forEach(i => {
+            const q = (meal.qty && meal.qty[i] && meal.qty[i][it.id]) || 0;
+            if (q > 0) { per[i].sub += q * price; per[i].lines.push({ name: it.name, qty: q, amount: q * price }); }
+          });
+        }
+      }
+      const ex = spread(Math.max(0, meal.extra || 0), Object.fromEntries(ids.map(i => [i, per[i].sub])));
+      ids.forEach(i => per[i].extra = ex[i] || 0);
+    }
+    let total = 0;
+    ids.forEach(i => { per[i].total = per[i].sub + per[i].extra; total += per[i].total; });
+    return { per, total, unassigned };
+  }
+  /* True once a person has filled in a meal: they have at least one line, or said they had nothing. */
+  function entered(meal, shares, pid) {
+    if (meal.mode === 'even') return true;
+    return shares.per[pid].lines.length > 0 || !!(meal.none && meal.none[pid]);
+  }
+  /* Running tab per person across the trip: { pid: { meals:[{meal, share}], total, paid, balance, payments } }. */
+  function tripTabs(state) {
+    const tabs = {};
+    state.people.forEach(p => tabs[p.id] = { meals: [], total: 0, paid: 0, balance: 0, payments: [] });
+    state.meals.forEach(m => {
+      const sh = mealShares(m, state.people);
+      state.people.forEach(p => { const s = sh.per[p.id]; if (s.total > 0) { tabs[p.id].meals.push({ meal: m, share: s }); tabs[p.id].total += s.total; } });
+    });
+    state.payments.forEach(pay => { const t = tabs[pay.personId]; if (t) { t.paid += pay.amount || 0; t.payments.push(pay); } });
+    state.people.forEach(p => tabs[p.id].balance = tabs[p.id].total - tabs[p.id].paid);
+    return tabs;
+  }
+
+  /* ---------- state ---------- */
+  const text = v => typeof v === 'string' && v.trim().length > 0 && v.length <= LIMITS.text;
+  const softText = v => typeof v === 'string' && v.length <= LIMITS.text;
+  const money = v => Number.isInteger(v) && v >= 0 && v <= LIMITS.money;
+  const isId = v => typeof v === 'string' && ID.test(v);
+
+  function newTrip(input) {
+    const people = [{ id: input.meId, name: input.me }].concat((input.friends || []).map(f => ({ id: f.id, name: f.name })));
+    if (!text(input.name)) return { error: 'Give the trip a name.' };
+    if (people.length > LIMITS.people) return { error: 'That is too many people for one trip.' };
+    const seen = new Set();
+    for (const p of people) {
+      if (!isId(p.id) || seen.has(p.id) || !text(p.name)) return { error: 'Every person needs a name.' };
+      seen.add(p.id); p.name = p.name.trim();
+    }
+    return { state: { name: input.name.trim(), createdAt: input.createdAt || '', bankerId: input.meId, gcash: { name: '', number: '', qr: '' }, people, meals: [], payments: [] } };
+  }
+
+  /* Apply one op to state in place. Returns null on success, or { code: 'forbidden' | 'invalid', message }.
+     Callers must apply to a clone if they need to roll back. Ops:
+       friend or owner:  qty {meal,pid,item,n}  none {meal,pid,on}  among {meal,item,pid,on}
+       owner only:       trip {name}  gcash {name?,number?,qr?}  banker {pid}
+                         personAdd {id,name}  personName {pid,name}  personDel {pid}
+                         mealAdd {id,name,at}  mealSet {meal,name?,at?,mode?,extra?,paid?,evenTotal?,evenAmong?}  mealDel {meal}
+                         itemAdd {meal,id,name,price}  itemSet {meal,item,name?,price?,shared?}  itemDel {meal,item}
+                         payAdd {id,pid,amount,method,at}  payDel {id} */
+  function applyOp(state, op, isOwner) {
+    const bad = m => ({ code: 'invalid', message: m || 'That change could not be read.' });
+    if (!op || typeof op !== 'object' || typeof op.type !== 'string') return bad();
+    if (!isOwner && !FRIEND_OPS.includes(op.type)) return { code: 'forbidden', message: 'Only the person who pays the bills can change that.' };
+    const person = id => state.people.find(p => p.id === id);
+    const meal = id => state.meals.find(m => m.id === id);
+    const has = k => Object.prototype.hasOwnProperty.call(op, k);
+    let m, it;
+    switch (op.type) {
+      case 'qty':
+        m = meal(op.meal); if (!m || !person(op.pid)) return bad('That meal or person is no longer on the list.');
+        it = m.items.find(i => i.id === op.item); if (!it || it.shared) return bad('That item is no longer on the menu.');
+        if (!Number.isInteger(op.n) || op.n < 0 || op.n > LIMITS.qty) return bad();
+        m.qty[op.pid] = m.qty[op.pid] || {};
+        if (op.n) { m.qty[op.pid][it.id] = op.n; delete m.none[op.pid]; } else delete m.qty[op.pid][it.id];
+        if (!Object.keys(m.qty[op.pid]).length) delete m.qty[op.pid];
+        return null;
+      case 'none':
+        m = meal(op.meal); if (!m || !person(op.pid)) return bad('That meal or person is no longer on the list.');
+        if (op.on) m.none[op.pid] = true; else delete m.none[op.pid];
+        return null;
+      case 'among':
+        m = meal(op.meal); if (!m || !person(op.pid)) return bad('That meal or person is no longer on the list.');
+        it = m.items.find(i => i.id === op.item); if (!it || !it.shared) return bad('That item is no longer on the menu.');
+        it.among = (it.among || []).filter(i => i !== op.pid);
+        if (op.on) { it.among.push(op.pid); delete m.none[op.pid]; }
+        return null;
+      case 'trip':
+        if (!text(op.name)) return bad('Give the trip a name.');
+        state.name = op.name.trim(); return null;
+      case 'gcash':
+        if (has('name')) { if (!softText(op.name)) return bad(); state.gcash.name = op.name.trim(); }
+        if (has('number')) { if (!softText(op.number)) return bad(); state.gcash.number = op.number.trim(); }
+        if (has('qr')) {
+          if (typeof op.qr !== 'string' || op.qr.length > LIMITS.qr || (op.qr && !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(op.qr))) return bad('That picture is too large or not an image.');
+          state.gcash.qr = op.qr;
+        }
+        return null;
+      case 'banker':
+        if (!person(op.pid)) return bad(); state.bankerId = op.pid; return null;
+      case 'personAdd':
+        if (!isId(op.id) || person(op.id) || !text(op.name)) return bad('Give the person a name.');
+        if (state.people.length >= LIMITS.people) return bad('That is too many people for one trip.');
+        state.people.push({ id: op.id, name: op.name.trim() }); return null;
+      case 'personName':
+        if (!person(op.pid) || !text(op.name)) return bad('Give the person a name.');
+        person(op.pid).name = op.name.trim(); return null;
+      case 'personDel':
+        if (!person(op.pid)) return null;
+        if (op.pid === state.bankerId) return bad('The person who pays the bills cannot be removed.');
+        state.people = state.people.filter(p => p.id !== op.pid);
+        state.meals.forEach(x => {
+          delete x.qty[op.pid]; delete x.none[op.pid];
+          x.evenAmong = (x.evenAmong || []).filter(i => i !== op.pid);
+          x.items.forEach(i => { i.among = (i.among || []).filter(a => a !== op.pid); });
+        });
+        state.payments = state.payments.filter(p => p.personId !== op.pid);
+        return null;
+      case 'mealAdd':
+        if (!isId(op.id) || meal(op.id) || !text(op.name) || !DATE.test(op.at || '')) return bad();
+        if (state.meals.length >= LIMITS.meals) return bad('This trip has too many meals.');
+        state.meals.push({ id: op.id, name: op.name.trim(), at: op.at, mode: 'items', items: [], qty: {}, none: {}, extra: 0, paid: null, evenTotal: 0, evenAmong: [] });
+        return null;
+      case 'mealSet':
+        m = meal(op.meal); if (!m) return bad('That meal is no longer on the list.');
+        if (has('name')) { if (!text(op.name)) return bad('Give the meal a name.'); }
+        if (has('at') && !DATE.test(op.at || '')) return bad();
+        if (has('mode') && op.mode !== 'items' && op.mode !== 'even') return bad();
+        if (has('extra') && !money(op.extra)) return bad();
+        if (has('paid') && op.paid !== null && !money(op.paid)) return bad();
+        if (has('evenTotal') && !money(op.evenTotal)) return bad();
+        if (has('evenAmong') && !(Array.isArray(op.evenAmong) && op.evenAmong.every(person))) return bad();
+        if (has('name')) m.name = op.name.trim();
+        ['at', 'mode', 'extra', 'paid', 'evenTotal'].forEach(k => { if (has(k)) m[k] = op[k]; });
+        if (has('evenAmong')) m.evenAmong = Array.from(new Set(op.evenAmong));
+        return null;
+      case 'mealDel':
+        state.meals = state.meals.filter(x => x.id !== op.meal); return null;
+      case 'itemAdd':
+        m = meal(op.meal); if (!m) return bad('That meal is no longer on the list.');
+        if (!isId(op.id) || m.items.find(i => i.id === op.id) || !text(op.name) || !money(op.price)) return bad('Give the item a name and a price.');
+        if (m.items.length >= LIMITS.items) return bad('This meal has too many items.');
+        m.items.push({ id: op.id, name: op.name.trim(), price: op.price, shared: false, among: [] }); return null;
+      case 'itemSet':
+        m = meal(op.meal); it = m && m.items.find(i => i.id === op.item); if (!it) return bad('That item is no longer on the menu.');
+        if (has('name') && !text(op.name)) return bad('Give the item a name.');
+        if (has('price') && !money(op.price)) return bad();
+        if (has('shared') && typeof op.shared !== 'boolean') return bad();
+        if (has('name')) it.name = op.name.trim();
+        if (has('price')) it.price = op.price;
+        if (has('shared') && op.shared !== it.shared) {
+          it.shared = op.shared; it.among = [];
+          Object.keys(m.qty).forEach(pid => { delete m.qty[pid][it.id]; if (!Object.keys(m.qty[pid]).length) delete m.qty[pid]; });
+        }
+        return null;
+      case 'itemDel':
+        m = meal(op.meal); if (!m) return null;
+        m.items = m.items.filter(i => i.id !== op.item);
+        Object.keys(m.qty).forEach(pid => { delete m.qty[pid][op.item]; if (!Object.keys(m.qty[pid]).length) delete m.qty[pid]; });
+        return null;
+      case 'payAdd':
+        if (!isId(op.id) || state.payments.find(p => p.id === op.id) || !person(op.pid)) return bad();
+        if (!money(op.amount) || op.amount === 0) return bad('Enter the amount you received.');
+        if (op.method !== 'gcash' && op.method !== 'cash') return bad();
+        if (typeof op.at !== 'string' || op.at.length > 40) return bad();
+        if (state.payments.length >= LIMITS.payments) return bad('This trip has too many payments.');
+        state.payments.push({ id: op.id, personId: op.pid, amount: op.amount, method: op.method, at: op.at }); return null;
+      case 'payDel':
+        state.payments = state.payments.filter(p => p.id !== op.id); return null;
+      default:
+        return bad();
+    }
+  }
+
+  return { LIMITS, FRIEND_OPS, splitEven, spread, mealShares, entered, tripTabs, newTrip, applyOp };
+});

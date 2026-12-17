@@ -1,0 +1,14 @@
+.git
+node_modules
+data
+test
+*.db
+*.db-wal
+*.db-shm
+prototype.html
+SPEC.md
+README.md
+Dockerfile
+.dockerignore
+.env*
+npm-debug.log
