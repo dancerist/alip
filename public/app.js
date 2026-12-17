@@ -310,7 +310,7 @@ function copyBox(){
 }
 function bar(pct){ return `<div class="prog"><div class="prog-fill" data-w="${Math.max(0, Math.min(100, Math.round(pct)))}"></div></div>`; }
 function topOwner(s){
-  return `<header class="top">${wordmark('a')}<button class="pill" id="trip-pill" data-act="tab" data-view="trip">${esc(s.name)}<span class="sr">, trip settings</span></button></header>`;
+  return `<header class="top">${wordmark('a')}<button class="pill" id="trip-pill" data-act="tab" data-view="trip" ${ui.view === 'trip' ? 'aria-current="page"' : ''}><span class="pill-t">${esc(s.name)}</span>${icon('trip', 18)}<span class="sr">, trip settings</span></button></header>`;
 }
 function topFriend(s, me){
   return `<header class="top">${wordmark('a')}<button class="pill pill-me" id="me-pill" data-act="notMe">${av(s, me, 'xs')}${esc(me.name)}<span class="sr">. Not you? Pick your name</span></button></header>`;
@@ -320,11 +320,11 @@ function subTop(backLabel, title, sub, extra, lead){
     <div class="subtop-t"><h1>${esc(title)}</h1>${sub ? `<span>${esc(sub)}</span>` : ''}</div>${extra || ''}</header>`;
 }
 function tabbar(items){
-  const cols = items.length === 2 ? 'two' : 'four';
+  const cols = items.length === 2 && items[0][0] === 'mine' ? 'two' : 'three';
   const btn = ([v, label, ic]) => `<button class="tab" id="tab-${v}" data-act="tab" data-view="${v}" ${ui.view === v ? 'aria-current="page"' : ''}>${icon(ic)}<span>${label}</span></button>`;
   if (cols === 'two') return `<nav class="tabbar two" aria-label="Sections">${items.map(btn).join('')}</nav>`;
-  return `<nav class="tabbar four" aria-label="Sections">${btn(items[0])}${btn(items[1])}
-    <button class="fab" id="add-expense" data-act="openAdd" aria-label="Add an expense">${icon('plus', 26)}</button>${btn(items[2])}</nav>`;
+  return `<nav class="tabbar three" aria-label="Sections">${btn(items[0])}
+    <button class="fab" id="add-expense" data-act="openAdd" aria-label="Add an expense">${icon('plus', 26)}</button>${btn(items[1])}</nav>`;
 }
 function inkbar(label, amount, button){
   return `<div class="inkbar"><div class="ib-l"><span class="ib-lab">${label}</span><span class="ib-amt">${amount}</span></div>${button || ''}</div>`;
@@ -372,6 +372,19 @@ const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.p
 const isAndroid = () => /Android/.test(navigator.userAgent);
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; scheduleRender(); });
 addEventListener('appinstalled', () => { installEvt = null; flag('alip-install-closed', true); scheduleRender(); });
+/* Appearance: follows the phone unless the person picks light or dark on this device. */
+function themePref(){ try { return localStorage.getItem('alip-theme') || ''; } catch (e) { return ''; } }
+function applyTheme(){
+  const t = themePref(), root = document.documentElement;
+  if (t === 'light' || t === 'dark') root.setAttribute('data-theme', t); else root.removeAttribute('data-theme');
+  const dark = t === 'dark' || (t !== 'light' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.querySelectorAll('meta[name="theme-color"]').forEach(m => { m.removeAttribute('media'); m.setAttribute('content', dark ? '#0E1330' : '#FFD60A'); });
+}
+function themeCard(){
+  const t = themePref();
+  const b = (v, label) => `<button id="theme-${v || 'auto'}" data-act="setTheme" data-theme="${v}" aria-pressed="${t === v}">${label}</button>`;
+  return `<section class="card pad"><h2>Appearance</h2><div class="seg" role="group" aria-label="Appearance">${b('', 'Auto')}${b('light', 'Light')}${b('dark', 'Dark')}</div></section>`;
+}
 function installCard(){
   if (standalone() || flag('alip-install-closed')) return '';
   let body;
@@ -692,6 +705,7 @@ function viewTrip(s){
     <div class="grid2"><label class="f" for="gc-name">GCash name<input type="text" id="gc-name" data-ch="gcashName" maxlength="80" value="${esc(g.name || '')}" autocomplete="name"></label>
     <label class="f" for="gc-num">GCash number<input type="text" inputmode="tel" id="gc-num" data-ch="gcashNumber" maxlength="80" value="${esc(g.number || '')}" autocomplete="tel"></label></div>
     ${qr}<label class="btn file-btn" for="gc-qr">${qr ? 'Replace the GCash QR code' : 'Add your GCash QR code'}<input type="file" class="sr" id="gc-qr" accept="image/*" data-ch="qrFile"></label></section>
+  ${themeCard()}
   ${installCard()}
   <section class="card pad"><h2>Other trips</h2>
     ${others.length ? `<ul class="list inset">${others.map(t => `<li><a class="xrow" id="sw-${esc(t.id)}" href="/t/${esc(t.id)}" data-link><span class="kicon k-trip" aria-hidden="true">${esc(initial(t.name || 'Trip'))}</span><span class="xrow-t"><span class="xrow-n">${esc(t.name || 'Trip')}</span><span class="xrow-s">${t.key ? 'You started this' : 'A friend\'s trip'}</span></span>${icon('chev', 20, 'chev')}</a></li>`).join('')}</ul>` : ''}
@@ -737,7 +751,7 @@ function viewMine(s, me){
   const pays = t.payments.map(p => `<li class="payline"><span>${esc(payLabel(p))}${day(p.at) ? `<small>${esc(day(p.at))}</small>` : ''}</span><span class="num paid">${peso(-p.amount)}</span></li>`).join('');
   const list = t.meals.length ? `<section class="card list-card"><ul class="list">${rows}</ul>${pays ? `<ul class="paylines">${pays}</ul>` : ''}
     <div class="total-row"><span>${t.paid ? 'Still to pay' : 'Total'}</span><span class="num">${peso(t.paid ? Math.max(0, t.balance) : t.total)}</span></div></section>` : '';
-  return { cls: '', html: `${topFriend(s, me)}<main class="stack">${copyBox()}${hero}${needs}${pay}${list}${installCard()}</main>`, tabs: true };
+  return { cls: '', html: `${topFriend(s, me)}<main class="stack">${copyBox()}${hero}${needs}${pay}${list}${themeCard()}${installCard()}</main>`, tabs: true };
 }
 function viewFriendExpenses(s, me){
   const meals = sortedMeals(s), pn = esc(payerName(s));
@@ -804,7 +818,7 @@ function screen(){
     else if (ui.view === 'expenses') out = meal ? viewMeal(s, meal) : viewExpenses(s);
     else if (ui.view === 'trip') out = viewTrip(s);
     else out = person ? viewPerson(s, person) : viewPeople(s);
-    if (out.tabs) out.html += tabbar([['people', 'People', 'people'], ['expenses', 'Expenses', 'expenses'], ['trip', 'Trip', 'trip']]);
+    if (out.tabs) out.html += tabbar([['people', 'People', 'people'], ['expenses', 'Expenses', 'expenses']]);
   } else {
     const me = friendMe(s);
     if (!me) out = viewPickMe(s);
@@ -1083,6 +1097,7 @@ const acts = {
   pickMe(d){ setMe(cur.id, d.pid); ui.view = 'mine'; ui.mealId = null; history.replaceState(null, '', '#mine'); window.scrollTo(0, 0); },
   notMe(){ setMe(cur.id, ''); ui.mealId = null; copyText = ''; window.scrollTo(0, 0); },
   async install(){ const e = installEvt; if (!e) return 'async'; installEvt = null; try { await e.prompt(); await e.userChoice; } catch (err) {} render(); return 'async'; },
+  setTheme(d){ try { if (d.theme) localStorage.setItem('alip-theme', d.theme); else localStorage.removeItem('alip-theme'); } catch (e) {} applyTheme(); },
   installHow(){ ui.installOpen = true; },
   installClose(){ flag('alip-install-closed', true); ui.installOpen = false; },
 };
@@ -1148,5 +1163,6 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
   addEventListener('load', () => { try { navigator.serviceWorker.register('/sw.js').catch(() => {}); } catch (e) {} });
 }
 
+applyTheme();
 route();
 })();

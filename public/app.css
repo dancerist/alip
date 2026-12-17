@@ -21,15 +21,26 @@
   color-scheme:light;
 }
 @media (prefers-color-scheme:dark){
-  :root{
+  :root:not([data-theme="light"]){
     --ground:#0E1330; --surface:#1A2147; --ink:#EEF1FF; --muted:#A7B0D6; --line:#2A3366;
     --pen:#8FA3FF; --owes:#FF6B7D; --paid:#4FD1A1; --zero:#6F7AA6;
     --soft:#242C5A; --dash:#3D4884; --pen-wash:#232C66; --paid-wash:#123A33;
     --btn:#EEF1FF; --on-btn:#0E1330; --bar:#232B5C; --bar-ink:#EEF1FF; --bar-muted:#C2C9EA;
     --shadow:0 6px 16px rgba(0,0,0,.45);
     color-scheme:dark;
+  
   }
 }
+:root[data-theme="dark"]{
+    --ground:#0E1330; --surface:#1A2147; --ink:#EEF1FF; --muted:#A7B0D6; --line:#2A3366;
+    --pen:#8FA3FF; --owes:#FF6B7D; --paid:#4FD1A1; --zero:#6F7AA6;
+    --soft:#242C5A; --dash:#3D4884; --pen-wash:#232C66; --paid-wash:#123A33;
+    --btn:#EEF1FF; --on-btn:#0E1330; --bar:#232B5C; --bar-ink:#EEF1FF; --bar-muted:#C2C9EA;
+    --shadow:0 6px 16px rgba(0,0,0,.45);
+    color-scheme:dark;
+  
+}
+:root[data-theme="light"]{color-scheme:light}
 
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent}
@@ -206,7 +217,7 @@ textarea{min-height:140px;resize:vertical;font-size:15px}
 
 /* ---------- tab bar ---------- */
 .tabbar{position:fixed;left:50%;bottom:0;transform:translateX(-50%);width:100%;max-width:480px;z-index:5;display:grid;align-items:center;padding:8px 12px;padding-bottom:max(18px,env(safe-area-inset-bottom));border-top:1px solid var(--line);background:var(--surface)}
-.tabbar.four{grid-template-columns:1fr 1fr 72px 2fr}
+.tabbar.three{grid-template-columns:1fr 84px 1fr}
 .tabbar.two{grid-template-columns:1fr 1fr}
 .tab{min-height:48px;border:0;background:none;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:500;color:var(--muted);border-radius:12px}
 .tab[aria-current="page"]{color:var(--ink);font-weight:700}
@@ -399,3 +410,7 @@ select:focus-visible{border-color:var(--pen);outline:none}
 @media (hover:hover){
   .xrow:hover .xrow-n,.prow:hover .prow-n{text-decoration:underline;text-underline-offset:3px}
 }
+
+.pill-t{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.pill svg{flex-shrink:0}
+.pill[aria-current="page"]{box-shadow:inset 0 0 0 2px var(--ink)}
