@@ -11,6 +11,8 @@ const ABC = 'abcdefghijklmnopqrstuvwxyz0123456789';
 const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), b => ABC[b % 36]).join('');
 const clone = o => (typeof structuredClone === 'function' ? structuredClone(o) : JSON.parse(JSON.stringify(o)));
 const peso = c => '₱' + (c / 100).toLocaleString('en-PH', { minimumFractionDigits: c % 100 ? 2 : 0, maximumFractionDigits: 2 });
+// The handwriting font has no peso sign, so headline amounts set the sign in the body font.
+const pesoH = c => '<span class="ps">₱</span>' + peso(c).slice(1);
 const plain = c => c ? String(c / 100) : '';
 const parseMoney = s => { const n = parseFloat(String(s).replace(/[^0-9.]/g, '')); return isFinite(n) ? Math.round(n * 100) : 0; };
 const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
@@ -246,7 +248,7 @@ function viewWho(s){
   let say;
   if (!billed) say = `Nothing is on the list yet.`;
   else if (!owed) say = `Everyone has paid you back.`;
-  else say = `${owing.length === 1 ? esc(owing[0].name) + ' owes' : numWord(owing.length) + ' friends owe'} you <mark>${peso(owed)}</mark>.`;
+  else say = `${owing.length === 1 ? esc(owing[0].name) + ' owes' : numWord(owing.length) + ' friends owe'} you <mark>${pesoH(owed)}</mark>.`;
   const sub = billed ? `${peso(back)} paid back so far, out of ${peso(billed)}.` : `Add a meal, then tally what each person had.`;
   const sorted = others.slice().sort((a, b) => tabs[b.id].balance - tabs[a.id].balance);
   const rows = sorted.map(p => {
@@ -337,7 +339,7 @@ function viewMeal(s, m){
   if (who && items.length){
     const idx = people.indexOf(who), nxt = people[(idx + 1) % people.length];
     tally = `<h3>${esc(who.name)} had</h3>${tallyRows(m, sh, who.id)}
-    <div class="total"><span>${esc(who.name)}'s part</span><span class="big">${peso(sh.per[who.id].total)}</span></div>
+    <div class="total"><span>${esc(who.name)}'s part</span><span class="big">${pesoH(sh.per[who.id].total)}</span></div>
     <div class="btns">${people.length > 1 ? `<button class="btn main" id="next-person" data-act="pick" data-pid="${esc(nxt.id)}">Next, ${esc(nxt.name)}</button>` : ''}
     ${sh.per[who.id].lines.length ? '' : `<button class="btn" id="had-none" data-act="none" aria-pressed="${!!(m.none && m.none[who.id])}">${esc(who.name)} had nothing</button>`}</div>`;
   } else if (!items.length) tally = `<p class="sub">Add what was on the table first, then tap a name to count what they had.</p>`;
@@ -349,7 +351,7 @@ function viewMeal(s, m){
     ${sh.total > 0 ? `<div class="btns"><button class="btn" id="spread-diff" data-act="spreadDiff">Add ${peso(m.paid - sh.total)} as a service charge</button></div>` : ''}`;
   else verdict = `<p class="bad">The tally is ${peso(sh.total - m.paid)} more than you paid.</p><p class="sub">Check the prices and the counts.</p>`;
   const check = `<div class="sheet pad"><h2>Check against the bill</h2>
-    <div class="total"><span>Tallied so far</span><span class="big">${peso(sh.total)}</span></div>
+    <div class="total"><span>Tallied so far</span><span class="big">${pesoH(sh.total)}</span></div>
     ${sh.unassigned ? `<p class="bad">${peso(sh.unassigned)} of shared items has nobody on it yet.</p>` : ''}
     <div class="grid2"><label class="f" for="meal-paid">What you paid<input type="text" inputmode="decimal" id="meal-paid" data-ch="paid" value="${m.paid == null ? '' : String(m.paid / 100)}" placeholder="0"></label>
     <label class="f" for="meal-extra">Service charge or tax<input type="text" inputmode="decimal" id="meal-extra" data-ch="extra" value="${plain(m.extra || 0)}" placeholder="0"></label></div>
@@ -395,7 +397,7 @@ function viewPickMe(s){
 function viewMine(s, me){
   const t = A.tripTabs(s)[me.id], payer = payerOf(s), pn = esc(payer ? payer.name : 'the payer'), g = s.gcash || {};
   let say;
-  if (t.balance > 0) say = `You owe ${pn} <mark>${peso(t.balance)}</mark>.`;
+  if (t.balance > 0) say = `You owe ${pn} <mark>${pesoH(t.balance)}</mark>.`;
   else if (t.total > 0) say = `You have paid ${pn} back.`;
   else say = `Nothing on your tab yet.`;
   const sub = t.total ? `${peso(t.paid)} paid back so far, out of ${peso(t.total)}.` : `Open a meal and tally what you had.`;
@@ -407,7 +409,7 @@ function viewMine(s, me){
   return `<p class="say">${say}</p><p class="sub">${sub}</p>
   <div class="btns"><button class="btn quiet" id="not-me" data-act="notMe">Not ${esc(me.name)}? Pick your name</button></div>
   <div class="sheet pad"><h2>Your tab</h2>
-    ${t.meals.length ? `<ul class="lines">${mealLines(t)}</ul><div class="total"><span>Total</span><span class="big">${peso(t.total)}</span></div>` : `<p class="sub">Nothing tallied for you yet.</p>`}
+    ${t.meals.length ? `<ul class="lines">${mealLines(t)}</ul><div class="total"><span>Total</span><span class="big">${pesoH(t.total)}</span></div>` : `<p class="sub">Nothing tallied for you yet.</p>`}
     ${paysH ? `<div><h3>Paid back</h3><ul class="lines">${paysH}</ul></div>` : ''}
     ${t.balance < 0 ? `<p class="sub">You paid ${peso(-t.balance)} more than your tab.</p>` : ''}
   </div>${send}`;
@@ -432,12 +434,12 @@ function viewFriendMeal(s, m, me){
   if (m.mode === 'even'){
     const among = (m.evenAmong && m.evenAmong.length ? m.evenAmong : s.people.map(p => p.id)).filter(i => sh.per[i]);
     return head + `<div class="sheet pad"><h2>This meal is split evenly</h2>
-      ${among.includes(me.id) ? `<div class="total"><span>Your share</span><span class="big">${peso(mine.total)}</span></div><p class="sub">${peso(m.evenTotal || 0)} split ${among.length} ${among.length === 1 ? 'way' : 'ways'}.</p>` : `<p class="sub">You are not part of this split.</p>`}
+      ${among.includes(me.id) ? `<div class="total"><span>Your share</span><span class="big">${pesoH(mine.total)}</span></div><p class="sub">${peso(m.evenTotal || 0)} split ${among.length} ${among.length === 1 ? 'way' : 'ways'}.</p>` : `<p class="sub">You are not part of this split.</p>`}
     </div>`;
   }
   if (!(m.items || []).length) return head + `<div class="sheet pad"><p class="sub">${pn} has not listed what was on the table yet.</p></div>`;
   return head + `<div class="sheet pad"><h2>What you had</h2>${tallyRows(m, sh, me.id)}
-    <div class="total"><span>Your part</span><span class="big">${peso(mine.total)}</span></div>
+    <div class="total"><span>Your part</span><span class="big">${pesoH(mine.total)}</span></div>
     ${mine.extra ? `<p class="sub">Includes ${peso(mine.extra)} as your share of the service charge.</p>` : ''}
     ${mine.lines.length ? '' : `<div class="btns"><button class="btn" id="had-none" data-act="none" aria-pressed="${!!(m.none && m.none[me.id])}">I had nothing</button></div>`}
   </div>`;

@@ -121,3 +121,5 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--in
 .file{min-height:44px;font-size:15px;color:var(--ink-soft)}
 .gc{display:flex;flex-direction:column;gap:2px}
 .gc b{font-size:20px;font-variant-numeric:tabular-nums}
+
+.ps{font-family:var(--body);font-weight:600;font-size:.6em;vertical-align:.14em;margin-right:.05em}
