@@ -123,3 +123,30 @@ test('applyOp: friends may only tally, and bad input is rejected', () => {
   ok(s, { type: 'qty', meal: 'meal01', pid: 'bbbbbb', item: 'item01', n: 0 }, false);
   assert.deepEqual(m.qty, {});
 });
+
+test('per-expense payments: marked payments pay their expense, the rest pays the oldest first', () => {
+  const A = require('../shared.js');
+  const st = A.newTrip({ name: 'T', me: 'Nico', meId: 'aaaaaa', friends: [{ id: 'bbbbbb', name: 'Ana' }] }).state;
+  const ok = (op, own) => assert.equal(A.applyOp(st, op, own), null, JSON.stringify(op));
+  ok({ type: 'mealAdd', id: 'day1aa', name: 'Day one', at: '2026-12-17', kind: 'fare' }, true);
+  ok({ type: 'mealSet', meal: 'day1aa', evenTotal: 20000 }, true);          // Ana 100.00
+  ok({ type: 'mealAdd', id: 'day2aa', name: 'Day two', at: '2026-12-18', kind: 'fare' }, true);
+  ok({ type: 'mealSet', meal: 'day2aa', evenTotal: 30000 }, true);          // Ana 150.00
+  ok({ type: 'payAdd', id: 'pay001', pid: 'bbbbbb', amount: 15000, method: 'gcash', at: 'x', meal: 'day2aa' }, true);
+  let tab = A.tripTabs(st).bbbbbb;
+  const by = id => tab.meals.find(m => m.meal.id === id);
+  assert.equal(by('day2aa').settled, true); assert.equal(by('day1aa').left, 10000); assert.equal(tab.balance, 10000);
+  ok({ type: 'payAdd', id: 'pay002', pid: 'bbbbbb', amount: 4000, method: 'cash', at: 'x' }, true);   // unmarked: oldest first
+  tab = A.tripTabs(st).bbbbbb;
+  assert.equal(by('day1aa').left, 6000); assert.equal(tab.credit, 0);
+  // a friend claims the rest of day one; confirming makes a payment marked for that expense
+  ok({ type: 'claim', id: 'claim001', pid: 'bbbbbb', amount: 6000, method: 'gcash', at: 'x', parts: [{ meal: 'day1aa', amount: 6000 }] }, false);
+  assert.notEqual(A.applyOp(st, { type: 'claim', id: 'claim002', pid: 'bbbbbb', amount: 6000, method: 'gcash', at: 'x', parts: [{ meal: 'day1aa', amount: 5000 }] }, false), null);
+  ok({ type: 'claimConfirm', id: 'claim001' }, true);
+  tab = A.tripTabs(st).bbbbbb;
+  assert.equal(tab.balance, 0); assert.equal(by('day1aa').settled, true); assert.equal(st.payments.at(-1).meal, 'day1aa');
+  // deleting an expense keeps the money on the tab
+  ok({ type: 'mealDel', meal: 'day2aa' }, true);
+  tab = A.tripTabs(st).bbbbbb;
+  assert.equal(tab.balance, -15000); assert.equal(tab.credit, 15000); assert.ok(st.payments.every(p => p.meal !== 'day2aa'));
+});

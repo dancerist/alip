@@ -89,8 +89,28 @@
       state.people.forEach(p => { const s = sh.per[p.id]; if (s.total > 0) { tabs[p.id].meals.push({ meal: m, share: s }); tabs[p.id].total += s.total; } });
     });
     state.payments.forEach(pay => { const t = tabs[pay.personId]; if (t) { t.paid += pay.amount || 0; t.payments.push(pay); } });
-    state.people.forEach(p => tabs[p.id].balance = tabs[p.id].total - tabs[p.id].paid);
+    state.people.forEach(p => { const t = tabs[p.id]; t.balance = t.total - t.paid; settle(t); });
     return tabs;
+  }
+
+  /* Work out how much of each expense on one person's tab is paid. A payment marked for an expense (pay.meal)
+     pays that expense first. Whatever is left over, plus every payment not marked for an expense, pays the
+     oldest unpaid expenses first. Sets paid, left and settled on each entry of tab.meals, and tab.credit
+     (money paid beyond everything they owe). */
+  function settle(tab) {
+    const byId = {};
+    tab.meals.forEach(x => { x.paid = 0; x.left = x.share.total; byId[x.meal.id] = x; });
+    let pool = 0;
+    tab.payments.forEach(pay => {
+      let a = pay.amount || 0;
+      const x = pay.meal ? byId[pay.meal] : null;
+      if (x) { const use = Math.min(a, x.left); x.paid += use; x.left -= use; a -= use; }
+      pool += a;
+    });
+    tab.meals.map((x, i) => [x, i]).sort((a, b) => String(a[0].meal.at || '').localeCompare(String(b[0].meal.at || '')) || a[1] - b[1])
+      .forEach(([x]) => { const use = Math.min(pool, x.left); x.paid += use; x.left -= use; pool -= use; });
+    tab.meals.forEach(x => { x.settled = x.left === 0; });
+    tab.credit = pool;
   }
 
   /* ---------- state ---------- */
@@ -135,11 +155,11 @@
                          personAdd {id,name}  personName {pid,name}  personDel {pid}
                          mealAdd {id,name,at}  mealSet {meal,name?,at?,mode?,extra?,paid?,evenTotal?,evenAmong?}  mealDel {meal}
                          itemAdd {meal,id,name,price}  itemSet {meal,item,name?,price?,shared?}  itemDel {meal,item}
-                         payAdd {id,pid,amount,method,at,note?}  payDel {id}
+                         payAdd {id,pid,amount,method,at,note?,meal?}  payDel {id}
                          claimConfirm {id}  claimDismiss {id}
        A meal is any expense: mealAdd also takes kind? and mode?; mealSet also takes kind?, headPrice?, custom? {pid: amount}.
        A claim is a friend saying "I have sent it": claim {id,pid,amount,method,at} (one open claim per person, a new one
-       replaces the old)  claimCancel {id}. Confirming turns it into a payment with the same id. */
+       replaces the old; optional parts [{meal, amount}] says which expenses it pays and must add up to amount)  claimCancel {id}. Confirming turns it into a payment with the same id. */
   function applyOp(state, op, isOwner) {
     const bad = m => ({ code: 'invalid', message: m || 'That change could not be read.' });
     if (!op || typeof op !== 'object' || typeof op.type !== 'string') return bad();
@@ -227,7 +247,11 @@
         if (has('evenAmong')) m.evenAmong = Array.from(new Set(op.evenAmong));
         return null;
       case 'mealDel':
-        state.meals = state.meals.filter(x => x.id !== op.meal); return null;
+        state.meals = state.meals.filter(x => x.id !== op.meal);
+        /* Money already paid for a deleted expense stays on the person's tab as an ordinary payment. */
+        state.payments.forEach(x => { if (x.meal === op.meal) delete x.meal; });
+        state.claims.forEach(x => { if (x.parts) x.parts = x.parts.filter(y => y.meal !== op.meal); });
+        return null;
       case 'itemAdd':
         m = meal(op.meal); if (!m) return bad('That meal is no longer on the list.');
         if (!isId(op.id) || m.items.find(i => i.id === op.id) || !text(op.name) || !money(op.price)) return bad('Give the item a name and a price.');
@@ -257,7 +281,10 @@
         if (typeof op.at !== 'string' || op.at.length > 40) return bad();
         if (state.payments.length >= LIMITS.payments) return bad('This trip has too many payments.');
         if (has('note') && !softText(op.note)) return bad();
-        state.payments.push({ id: op.id, personId: op.pid, amount: op.amount, method: op.method, at: op.at, note: has('note') ? op.note.trim() : '' }); return null;
+        if (has('meal') && !meal(op.meal)) return bad('That expense is no longer on the list.');
+        c = { id: op.id, personId: op.pid, amount: op.amount, method: op.method, at: op.at, note: has('note') ? op.note.trim() : '' };
+        if (has('meal')) c.meal = op.meal;
+        state.payments.push(c); return null;
       case 'payDel':
         state.payments = state.payments.filter(p => p.id !== op.id); return null;
       case 'claim':
@@ -266,16 +293,33 @@
         if (!money(op.amount) || op.amount === 0) return bad('Enter the amount you sent.');
         if (op.method !== 'gcash' && op.method !== 'cash') return bad();
         if (typeof op.at !== 'string' || op.at.length > 40) return bad();
+        if (has('parts')) {
+          /* parts: which expenses this money is for. Amounts must add up to the claim. */
+          if (!Array.isArray(op.parts) || !op.parts.length || op.parts.length > LIMITS.meals || op.id.length > 14) return bad();
+          if (!op.parts.every(x => x && meal(x.meal) && money(x.amount) && x.amount > 0)) return bad('One of those expenses is no longer on the list.');
+          if (new Set(op.parts.map(x => x.meal)).size !== op.parts.length) return bad();
+          if (op.parts.reduce((a, x) => a + x.amount, 0) !== op.amount) return bad();
+        }
         state.claims = state.claims.filter(x => x.pid !== op.pid);
-        state.claims.push({ id: op.id, pid: op.pid, amount: op.amount, method: op.method, at: op.at }); return null;
+        c = { id: op.id, pid: op.pid, amount: op.amount, method: op.method, at: op.at };
+        if (has('parts')) c.parts = op.parts.map(x => ({ meal: x.meal, amount: x.amount }));
+        state.claims.push(c); return null;
       case 'claimCancel':
       case 'claimDismiss':
         state.claims = state.claims.filter(x => x.id !== op.id); return null;
       case 'claimConfirm':
         c = state.claims.find(x => x.id === op.id); if (!c) return bad('That note is no longer on the list.');
-        if (state.payments.length >= LIMITS.payments) return bad('This trip has too many payments.');
+        it = c.parts && c.parts.length ? c.parts : null;
+        if (state.payments.length + (it ? it.length : 1) > LIMITS.payments) return bad('This trip has too many payments.');
         state.claims = state.claims.filter(x => x.id !== op.id);
-        state.payments.push({ id: c.id, personId: c.pid, amount: c.amount, method: c.method, at: c.at }); return null;
+        if (!it) { state.payments.push({ id: c.id, personId: c.pid, amount: c.amount, method: c.method, at: c.at }); return null; }
+        /* One payment per expense, so each expense shows as paid by itself. An expense deleted since is kept as money on the tab. */
+        it.forEach((x, i) => {
+          const pay = { id: c.id + ('0' + i.toString(36)).slice(-2), personId: c.pid, amount: x.amount, method: c.method, at: c.at };
+          if (meal(x.meal)) pay.meal = x.meal;
+          if (!state.payments.find(y => y.id === pay.id)) state.payments.push(pay);
+        });
+        return null;
       default:
         return bad();
     }
