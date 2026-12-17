@@ -12,3 +12,4 @@ Dockerfile
 .dockerignore
 .env*
 npm-debug.log
+design

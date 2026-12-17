@@ -9,7 +9,11 @@
   const LIMITS = { people: 40, meals: 200, items: 60, payments: 1000, text: 80, qty: 99, money: 100000000, qr: 280000 };
   const ID = /^[a-z0-9]{6,16}$/;
   const DATE = /^\d{4}-\d{2}-\d{2}$/;
-  const FRIEND_OPS = ['qty', 'none', 'among'];
+  const FRIEND_OPS = ['qty', 'none', 'among', 'claim', 'claimCancel'];
+  const KINDS = ['dine', 'fare', 'tickets', 'stay', 'groceries', 'other'];
+  const MODES = ['items', 'even', 'head', 'custom'];
+  /* How a new expense of each kind splits unless the owner changes it. */
+  const DEFAULT_MODE = { dine: 'items', fare: 'even', tickets: 'head', stay: 'even', groceries: 'even', other: 'even' };
 
   /* ---------- money ---------- */
   function splitEven(total, ids) {
@@ -40,6 +44,14 @@
       const among = (meal.evenAmong && meal.evenAmong.length ? meal.evenAmong : ids).filter(i => per[i]);
       const s = splitEven(meal.evenTotal || 0, among);
       among.forEach(i => { per[i].sub = s[i]; if (s[i]) per[i].lines.push({ name: 'Even split', share: among.length, amount: s[i] }); });
+    } else if (meal.mode === 'head') {
+      /* One price a head: everyone ticked pays headPrice. Nobody ticked means everyone went. */
+      const among = (meal.evenAmong && meal.evenAmong.length ? meal.evenAmong : ids).filter(i => per[i]);
+      const price = meal.headPrice || 0;
+      among.forEach(i => { per[i].sub = price; if (price) per[i].lines.push({ name: 'One head', amount: price }); });
+    } else if (meal.mode === 'custom') {
+      /* Amounts set by hand, one per person. */
+      ids.forEach(i => { const a = (meal.custom && meal.custom[i]) || 0; per[i].sub = a; if (a) per[i].lines.push({ name: 'Set amount', amount: a }); });
     } else {
       for (const it of meal.items || []) {
         const price = it.price || 0;
@@ -64,13 +76,14 @@
   }
   /* True once a person has filled in a meal: they have at least one line, or said they had nothing. */
   function entered(meal, shares, pid) {
-    if (meal.mode === 'even') return true;
+    if (meal.mode !== 'items') return true;
     return shares.per[pid].lines.length > 0 || !!(meal.none && meal.none[pid]);
   }
   /* Running tab per person across the trip: { pid: { meals:[{meal, share}], total, paid, balance, payments } }. */
   function tripTabs(state) {
     const tabs = {};
-    state.people.forEach(p => tabs[p.id] = { meals: [], total: 0, paid: 0, balance: 0, payments: [] });
+    state.people.forEach(p => tabs[p.id] = { meals: [], total: 0, paid: 0, balance: 0, payments: [], claim: null });
+    (state.claims || []).forEach(c => { if (tabs[c.pid]) tabs[c.pid].claim = c; });
     state.meals.forEach(m => {
       const sh = mealShares(m, state.people);
       state.people.forEach(p => { const s = sh.per[p.id]; if (s.total > 0) { tabs[p.id].meals.push({ meal: m, share: s }); tabs[p.id].total += s.total; } });
@@ -86,6 +99,23 @@
   const money = v => Number.isInteger(v) && v >= 0 && v <= LIMITS.money;
   const isId = v => typeof v === 'string' && ID.test(v);
 
+  /* Fill in fields that trips saved by older versions do not have. Safe to call on every read. */
+  function normalize(state) {
+    if (!Array.isArray(state.claims)) state.claims = [];
+    if (!state.gcash) state.gcash = { name: '', number: '', qr: '' };
+    (state.meals || []).forEach(m => {
+      if (!KINDS.includes(m.kind)) m.kind = 'dine';
+      if (!MODES.includes(m.mode)) m.mode = 'items';
+      if (!Array.isArray(m.items)) m.items = [];
+      if (!m.qty) m.qty = {};
+      if (!m.none) m.none = {};
+      if (!Array.isArray(m.evenAmong)) m.evenAmong = [];
+      if (!Number.isInteger(m.headPrice)) m.headPrice = 0;
+      if (!m.custom) m.custom = {};
+    });
+    return state;
+  }
+
   function newTrip(input) {
     const people = [{ id: input.meId, name: input.me }].concat((input.friends || []).map(f => ({ id: f.id, name: f.name })));
     if (!text(input.name)) return { error: 'Give the trip a name.' };
@@ -95,7 +125,7 @@
       if (!isId(p.id) || seen.has(p.id) || !text(p.name)) return { error: 'Every person needs a name.' };
       seen.add(p.id); p.name = p.name.trim();
     }
-    return { state: { name: input.name.trim(), createdAt: input.createdAt || '', bankerId: input.meId, gcash: { name: '', number: '', qr: '' }, people, meals: [], payments: [] } };
+    return { state: { name: input.name.trim(), createdAt: input.createdAt || '', bankerId: input.meId, gcash: { name: '', number: '', qr: '' }, people, meals: [], payments: [], claims: [] } };
   }
 
   /* Apply one op to state in place. Returns null on success, or { code: 'forbidden' | 'invalid', message }.
@@ -105,7 +135,11 @@
                          personAdd {id,name}  personName {pid,name}  personDel {pid}
                          mealAdd {id,name,at}  mealSet {meal,name?,at?,mode?,extra?,paid?,evenTotal?,evenAmong?}  mealDel {meal}
                          itemAdd {meal,id,name,price}  itemSet {meal,item,name?,price?,shared?}  itemDel {meal,item}
-                         payAdd {id,pid,amount,method,at}  payDel {id} */
+                         payAdd {id,pid,amount,method,at}  payDel {id}
+                         claimConfirm {id}  claimDismiss {id}
+       A meal is any expense: mealAdd also takes kind? and mode?; mealSet also takes kind?, headPrice?, custom? {pid: amount}.
+       A claim is a friend saying "I have sent it": claim {id,pid,amount,method,at} (one open claim per person, a new one
+       replaces the old)  claimCancel {id}. Confirming turns it into a payment with the same id. */
   function applyOp(state, op, isOwner) {
     const bad = m => ({ code: 'invalid', message: m || 'That change could not be read.' });
     if (!op || typeof op !== 'object' || typeof op.type !== 'string') return bad();
@@ -113,7 +147,8 @@
     const person = id => state.people.find(p => p.id === id);
     const meal = id => state.meals.find(m => m.id === id);
     const has = k => Object.prototype.hasOwnProperty.call(op, k);
-    let m, it;
+    normalize(state);
+    let m, it, c;
     switch (op.type) {
       case 'qty':
         m = meal(op.meal); if (!m || !person(op.pid)) return bad('That meal or person is no longer on the list.');
@@ -160,26 +195,35 @@
         state.meals.forEach(x => {
           delete x.qty[op.pid]; delete x.none[op.pid];
           x.evenAmong = (x.evenAmong || []).filter(i => i !== op.pid);
+          delete x.custom[op.pid];
           x.items.forEach(i => { i.among = (i.among || []).filter(a => a !== op.pid); });
         });
         state.payments = state.payments.filter(p => p.personId !== op.pid);
+        state.claims = state.claims.filter(x => x.pid !== op.pid);
         return null;
       case 'mealAdd':
         if (!isId(op.id) || meal(op.id) || !text(op.name) || !DATE.test(op.at || '')) return bad();
-        if (state.meals.length >= LIMITS.meals) return bad('This trip has too many meals.');
-        state.meals.push({ id: op.id, name: op.name.trim(), at: op.at, mode: 'items', items: [], qty: {}, none: {}, extra: 0, paid: null, evenTotal: 0, evenAmong: [] });
+        if (has('kind') && !KINDS.includes(op.kind)) return bad();
+        if (has('mode') && !MODES.includes(op.mode)) return bad();
+        if (state.meals.length >= LIMITS.meals) return bad('This trip has too many expenses.');
+        c = has('kind') ? op.kind : 'dine';
+        state.meals.push({ id: op.id, kind: c, name: op.name.trim(), at: op.at, mode: has('mode') ? op.mode : DEFAULT_MODE[c], items: [], qty: {}, none: {}, extra: 0, paid: null, evenTotal: 0, evenAmong: [], headPrice: 0, custom: {} });
         return null;
       case 'mealSet':
-        m = meal(op.meal); if (!m) return bad('That meal is no longer on the list.');
-        if (has('name')) { if (!text(op.name)) return bad('Give the meal a name.'); }
+        m = meal(op.meal); if (!m) return bad('That expense is no longer on the list.');
+        if (has('name')) { if (!text(op.name)) return bad('Give the expense a name.'); }
         if (has('at') && !DATE.test(op.at || '')) return bad();
-        if (has('mode') && op.mode !== 'items' && op.mode !== 'even') return bad();
+        if (has('mode') && !MODES.includes(op.mode)) return bad();
+        if (has('kind') && !KINDS.includes(op.kind)) return bad();
+        if (has('headPrice') && !money(op.headPrice)) return bad();
+        if (has('custom') && !(op.custom && typeof op.custom === 'object' && !Array.isArray(op.custom) && Object.keys(op.custom).every(k => person(k) && money(op.custom[k])))) return bad();
         if (has('extra') && !money(op.extra)) return bad();
         if (has('paid') && op.paid !== null && !money(op.paid)) return bad();
         if (has('evenTotal') && !money(op.evenTotal)) return bad();
         if (has('evenAmong') && !(Array.isArray(op.evenAmong) && op.evenAmong.every(person))) return bad();
         if (has('name')) m.name = op.name.trim();
-        ['at', 'mode', 'extra', 'paid', 'evenTotal'].forEach(k => { if (has(k)) m[k] = op[k]; });
+        ['at', 'mode', 'kind', 'extra', 'paid', 'evenTotal', 'headPrice'].forEach(k => { if (has(k)) m[k] = op[k]; });
+        if (has('custom')) { m.custom = {}; Object.keys(op.custom).forEach(k => { if (op.custom[k]) m.custom[k] = op.custom[k]; }); }
         if (has('evenAmong')) m.evenAmong = Array.from(new Set(op.evenAmong));
         return null;
       case 'mealDel':
@@ -215,10 +259,26 @@
         state.payments.push({ id: op.id, personId: op.pid, amount: op.amount, method: op.method, at: op.at }); return null;
       case 'payDel':
         state.payments = state.payments.filter(p => p.id !== op.id); return null;
+      case 'claim':
+        if (!isId(op.id) || !person(op.pid) || op.pid === state.bankerId) return bad();
+        if (state.claims.find(x => x.id === op.id) || state.payments.find(p => p.id === op.id)) return bad();
+        if (!money(op.amount) || op.amount === 0) return bad('Enter the amount you sent.');
+        if (op.method !== 'gcash' && op.method !== 'cash') return bad();
+        if (typeof op.at !== 'string' || op.at.length > 40) return bad();
+        state.claims = state.claims.filter(x => x.pid !== op.pid);
+        state.claims.push({ id: op.id, pid: op.pid, amount: op.amount, method: op.method, at: op.at }); return null;
+      case 'claimCancel':
+      case 'claimDismiss':
+        state.claims = state.claims.filter(x => x.id !== op.id); return null;
+      case 'claimConfirm':
+        c = state.claims.find(x => x.id === op.id); if (!c) return bad('That note is no longer on the list.');
+        if (state.payments.length >= LIMITS.payments) return bad('This trip has too many payments.');
+        state.claims = state.claims.filter(x => x.id !== op.id);
+        state.payments.push({ id: c.id, personId: c.pid, amount: c.amount, method: c.method, at: c.at }); return null;
       default:
         return bad();
     }
   }
 
-  return { LIMITS, FRIEND_OPS, splitEven, spread, mealShares, entered, tripTabs, newTrip, applyOp };
+  return { LIMITS, FRIEND_OPS, KINDS, MODES, DEFAULT_MODE, normalize, splitEven, spread, mealShares, entered, tripTabs, newTrip, applyOp };
 });
