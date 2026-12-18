@@ -242,8 +242,8 @@ function fxApply(){
 }
 const isCopied = id => { const c = copied.get(id); return !!c && Date.now() - c.t < c.ms; };
 const copyLab = (id, html) => isCopied(id) ? `${icon('check', 20)}<span>${esc(copied.get(id).lab)}</span>`
-  : waiting.has(id) ? `<span>${esc(waiting.get(id))}</span>` : html;
-const copyCls = id => isCopied(id) ? ' is-copied' : waiting.has(id) ? ' is-waiting' : '';
+  : waiting.get(id) ? `<span>${esc(waiting.get(id))}</span>` : html;
+const copyCls = id => isCopied(id) ? ' is-copied' : waiting.get(id) ? ' is-waiting' : '';
 function markCopied(id, lab, ms){
   const t = Date.now(), c = { t, lab: lab || 'Copied', ms: ms || COPIED_MS }; copied.set(id, c);
   setTimeout(() => { if (copied.get(id) === c){ copied.delete(id); scheduleRender(); } }, c.ms + 20);
@@ -1769,8 +1769,8 @@ async function copy(text, done, id){
 }
 async function share(text, done, id){
   if (navigator.share){
-    try { await navigator.share({ text }); return; }
-    catch (e) { if (e && e.name === 'AbortError') return; }
+    try { await navigator.share({ text }); render(); return; }
+    catch (e) { if (e && e.name === 'AbortError'){ render(); return; } }
   }
   return copy(text, done, id);
 }
@@ -2003,6 +2003,7 @@ const acts = {
     const r = await remindPush(T, p.id);
     clearTimeout(slow); waiting.delete(id);
     if (T !== cur) return 'async';
+    render();   // the button gets its own words back before the share sheet or the copy takes over
     if (r && r.sent.includes(p.id)){
       buzz(15); markCopied(id, 'Sent to their phone', 2600); announce(`Sent the reminder to ${p.name}'s phone.`); render();
       return 'async';
