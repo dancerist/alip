@@ -425,6 +425,35 @@ select:focus-visible{border-color:var(--pen);outline:none}
 .notif-on .btn{flex-shrink:0}
 .btn.is-waiting{opacity:.75}
 
+/* ---------- receipt scanning: the card on an items expense, and the review sheet ---------- */
+.scan{gap:10px}
+.scan .scan-btn{align-self:stretch}
+.scan .btn-row .file-btn{align-self:auto}
+/* Reading: the button's place and size, in the busy look (no spinner). */
+.scan-busy{min-height:52px;border-radius:16px;background:var(--btn);color:var(--on-btn);opacity:.75;display:flex;align-items:center;justify-content:center;padding:0 18px;font-size:16px;font-weight:700;text-align:center}
+.scanlist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.scrow{display:flex;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+.scrow:first-child{padding-top:2px}
+.scrow:last-child{border-bottom:0;padding-bottom:0}
+.scrow>.tick{margin-top:2px}
+.scrow-f{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:8px}
+.scrow-2{display:flex;align-items:center;gap:10px}
+.scrow-2 .money-in{width:124px;flex-shrink:0}
+.scrow-n{display:flex;flex-direction:column;min-width:0;font-size:14px;font-weight:500;color:var(--muted);line-height:1.25;overflow-wrap:anywhere}
+.scrow-n .pen{font-weight:600}
+/* Unticked: still editable, just quieter, so it is clear it will not be added. */
+.scrow.off .scrow-f input[type=text],.scrow.off .money-in{color:var(--muted)}
+.scrow.off .scrow-f input[type=text]{border-style:dashed}
+.scrow.off .money-in{border-style:dashed}
+.scrow.off .money-in input[type=text]{border-style:none}
+.scx{gap:4px}
+.scx-row{display:flex;flex-direction:column}
+.scx-row+.scx-row{border-top:1px solid var(--line);padding-top:8px}
+.scx-t{font-size:16px;font-weight:600;padding-top:2px}
+.scan-msg strong{font-weight:700}
+.scan-note{padding:0 4px;font-size:15px;font-weight:600;color:var(--ink)}
+#scan-fit{padding:0 4px}
+
 /* ---------- swipe rows: the row slides left over its actions; More opens the same actions ---------- */
 .swipe{position:relative;overflow:hidden}
 .sw-row{position:relative;z-index:1;display:flex;align-items:center;min-width:0;overflow:hidden;background:var(--surface);touch-action:pan-y}
@@ -514,6 +543,7 @@ button,.btn,.tab,nav,.tabbar,.inkbar .btn,.xrow,.prow,.rowbtn,.icard,.pcard,.kca
   .cnt.pop{animation:pop 180ms cubic-bezier(.3,1.6,.5,1)}
   .flash{animation:flash 900ms ease-out}
   .drawcheck path.draw{animation:draw 350ms cubic-bezier(.65,0,.35,1) backwards}
+  .scan-busy{animation:breathe 1.6s ease-in-out infinite}
   .sk{background-image:linear-gradient(100deg,transparent 30%,var(--soft) 50%,transparent 70%);background-size:220% 100%;background-repeat:no-repeat;animation:shimmer 1.3s linear infinite}
   /* Screen changes (View Transitions): a quick cross-fade for tabs, a short push for sub-screens. */
   ::view-transition-old(root),::view-transition-new(root){animation-duration:180ms}
@@ -529,6 +559,7 @@ button,.btn,.tab,nav,.tabbar,.inkbar .btn,.xrow,.prow,.rowbtn,.icard,.pcard,.kca
 @keyframes pop{40%{transform:scale(1.28)}}
 @keyframes flash{from{background-color:var(--pen-wash)}to{background-color:transparent}}
 @keyframes draw{from{stroke-dashoffset:1}}
+@keyframes breathe{50%{opacity:.55}}
 @keyframes shimmer{from{background-position:120% 0}to{background-position:-120% 0}}
 @keyframes vt-in-right{from{opacity:0;transform:translateX(48px)}}
 @keyframes vt-out-left{to{opacity:0;transform:translateX(-24px)}}

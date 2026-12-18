@@ -25,6 +25,8 @@ Settings (environment variables):
 | `DATA_DIR` | `./data` | Folder for the database file `alip.db`. |
 | `TRUST_PROXY` | off | Set to `1` when running behind a proxy, so rate limits use the visitor's address from `x-forwarded-for`. |
 | `PUBLIC_URL` | unset | The app's real address, for example `https://alip.example.com`. See "The app's address" below. |
+| `ANTHROPIC_API_KEY` | unset | Turns on receipt scanning. See "Receipt scanning" below. |
+| `ALIP_SCAN_MODEL` | `claude-sonnet-5-5` | The Claude model that reads receipts. |
 
 ## Files
 
@@ -139,6 +141,22 @@ Things to know:
   (iOS 16.4 or newer). In Safari itself they are not available.
 - Limits: at most 20 phones per person per trip, 300 per trip, 40 notifications per phone per hour, reminders
   6 per hour per trip.
+
+## Receipt scanning
+
+The owner can take a photo of a receipt and have its items read for them. They always see the items in a review
+screen first; nothing is added to the trip until they tap "Add".
+
+- **`ANTHROPIC_API_KEY`**: an Anthropic API key. Without it the feature is off and the button is not shown. The key
+  is read once at start and is never logged, returned to the app or put in an error message.
+- **`ALIP_SCAN_MODEL`** (optional, default `claude-sonnet-5-5`): which Claude model reads the receipts.
+- **Photos are sent to Anthropic's API to be read.** Alip does not store them: the photo lives in memory for the
+  length of that one request and is never written to disk or logged, and neither is what the model replied.
+- **Each scan costs API usage** on that key (one image plus a short reply). Limits keep this bounded: 12 scans an
+  hour per trip, 40 a day per visitor address, at most 2 scans running at once, photos up to about 1.1 MB.
+- The server needs **outbound HTTPS to `api.anthropic.com`**. It only ever posts to
+  `https://api.anthropic.com/v1/messages`, refuses redirects, and gives up after 40 seconds; then the owner is told
+  to try again or type the items in.
 
 ## Accounts
 

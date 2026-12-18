@@ -52,7 +52,7 @@ test('/api/me has site: the PUBLIC_URL origin, or null when unset or not a valid
     const port = await start(publicUrl);
     const r = await raw(port, 'GET', '/api/me');
     assert.equal(r.status, 200);
-    assert.deepEqual(JSON.parse(r.body), { user: null, trips: [], site }, String(publicUrl));
+    assert.deepEqual(JSON.parse(r.body), { user: null, trips: [], site, scan: false }, String(publicUrl));
   }
 });
 

@@ -64,6 +64,7 @@ const I = {
   trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>',
   phone: '<rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M10.5 18.5h3"/>',
   bell: '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>',
+  camera: '<path d="M4 8h3l1.6-2.5h6.8L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/>',
 };
 const icon = (name, size, cls) => `<svg class="ic${cls ? ' ' + cls : ''}" width="${size || 24}" height="${size || 24}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${I[name] || ''}</svg>`;
 const wordmark = (tag) => `<${tag} class="wm" ${tag === 'a' ? 'href="/" data-link aria-label="Alip, start page"' : 'aria-label="Alip"'}><span aria-hidden="true">ali<span class="wm-p">p<span class="b1"></span><span class="b2"></span></span></span></${tag}>`;
@@ -119,6 +120,7 @@ function flag(k, v){ try { if (v === undefined) return localStorage.getItem(k) =
    after a successful submit or when the screen goes. */
 let account = null;          // {email} when signed in
 let site = null;             // the site's own public address from /api/me ("https://alip.nico.ph"), or null
+let scanOn = false;          // /api/me says this server can read receipts (it has an Anthropic key)
 let acctTrips = [];          // [{id, name, updatedAt}] owned by the account, newest first
 let meStatus = 'loading';    // 'loading' | 'ok' | 'error'
 let meSeq = 0;
@@ -151,6 +153,7 @@ async function loadMe(){
   if (res && res.ok && d && typeof d === 'object'){
     account = d.user && typeof d.user.email === 'string' ? { email: d.user.email } : null;
     site = typeof d.site === 'string' && /^https?:\/\/[^/?#\s]+$/.test(d.site.replace(/\/$/, '')) ? d.site.replace(/\/$/, '') : null;
+    scanOn = d.scan === true;
     acctTrips = account && Array.isArray(d.trips) ? d.trips.filter(t => t && ID_OK.test(t.id)).map(t => ({ id: t.id, name: String(t.name || ''), updatedAt: t.updatedAt })) : [];
     meStatus = 'ok';
   } else if (meStatus === 'loading') meStatus = 'error';
@@ -271,7 +274,8 @@ function squareMark(pid){
 }
 function freshUi(){
   return { view: 'people', person: null, mealId: null, pid: null, edit: false, adding: false, chip: false, chipPid: null,
-    confirm: null, mark: null, sqOpen: false, installOpen: false, qrBig: false, pushed: false, backY: 0 };
+    confirm: null, mark: null, sqOpen: false, installOpen: false, qrBig: false, pushed: false, backY: 0,
+    scan: false, scanPushed: false, scanY: 0 };
 }
 
 /* ---------- sync with the server ----------
@@ -356,7 +360,7 @@ function closeTrip(){
   const T = cur; if (!T) return;
   T.closed = true; if (T.es) T.es.close(); clearTimeout(T.esTimer);
   cur = null; // a session with unsaved ops keeps sending them in the background
-  clearChangePw();
+  clearChangePw(); review = null;
 }
 function dispatch(ops){
   const T = cur; if (!T || T.status !== 'ok') return false;
@@ -401,20 +405,20 @@ addEventListener('beforeunload', e => { if (cur && cur.queue.length){ e.preventD
 
 /* ---------- routing ----------
    Path: "/" home, "/t/:id" trip. Hash: the screen inside a trip ("#people", "#people/<pid>", "#expenses",
-   "#expenses/<mealId>", "#add", "#trip", "#mine"). Tabs replace the history entry; sub-screens push one,
-   so the phone's back button closes them. "#k=<key>" and "#me=<pid>" are read once and removed. */
+   "#expenses/<mealId>", "#expenses/<mealId>/scan" (the receipt review), "#add", "#trip", "#mine"). Tabs replace the
+   history entry; sub-screens push one, so the phone's back button closes them. "#k=<key>" and "#me=<pid>" are read once and removed. */
 const views = T => T && T.owner ? ['people', 'expenses', 'add', 'trip'] : ['mine', 'expenses'];
 const isSub = () => !!(ui.person || ui.mealId || ui.view === 'add');
 function hashFor(){
   let h = ui.view;
   if (ui.view === 'people' && ui.person) h += '/' + ui.person;
-  if (ui.view === 'expenses' && ui.mealId) h += '/' + ui.mealId;
+  if (ui.view === 'expenses' && ui.mealId) h += '/' + ui.mealId + (ui.scan ? '/scan' : '');
   return '#' + h;
 }
 function readHash(T){
   const raw = location.hash.slice(1);
   if (/^(k|me)=/.test(raw) || raw === 'account') return;
-  let [v, sub] = raw.split('/');
+  let [v, sub, sub2] = raw.split('/');
   v = { who: 'people', meals: 'expenses' }[v] || v;
   const vs = views(T);
   if (!vs.includes(v)) v = vs[0];
@@ -422,6 +426,10 @@ function readHash(T){
   ui.view = v;
   ui.person = v === 'people' && sub && ID_OK.test(sub) ? sub : null;
   ui.mealId = v === 'expenses' && sub && ID_OK.test(sub) ? sub : null;
+  // The receipt review only exists in memory: an address that asks for it without one (a reload, an old history
+  // entry) opens the expense instead. Any other address leaves it, and leaving it discards what was read.
+  ui.scan = sub2 === 'scan' && !!review && review.tripId === T.id && review.mealId === ui.mealId;
+  if (!ui.scan){ review = null; ui.scanPushed = false; if (sub2 !== undefined) history.replaceState(null, '', hashFor()); }
 }
 function takeHash(id){
   const h = location.hash;
@@ -457,9 +465,10 @@ function route(){
   if (gotKey && cur && cur.id === id && cur.key !== storedKey(id)) closeTrip();
   if (cur && cur.id === id && cur.epoch !== authEpoch) closeTrip();
   if (!cur || cur.id !== id){ closeTrip(); ui = freshUi(); cur = session(id); if (!nav) navTo('fade', 0); load(cur); render(); return; }
-  const wasSub = prevPage === 'trip' && isSub();
+  const wasSub = prevPage === 'trip' && isSub(), wasScan = prevPage === 'trip' && ui.scan;
   if (cur.status === 'ok') readHash(cur);
-  if (!nav && wasSub && !isSub()) navTo('back', ui.backY || 0);
+  if (!nav && wasScan && !ui.scan && isSub()) navTo('back', ui.scanY || 0);
+  else if (!nav && wasSub && !isSub()) navTo('back', ui.backY || 0);
   else if (!nav && !wasSub && isSub()) navTo('fwd', 0);
   render();
 }
@@ -482,12 +491,13 @@ function openSub(view, id){
   navTo('fwd', 0);
 }
 function goBack(){
+  if (ui.scan) return leaveReview();
   if (ui.pushed){ ui.pushed = false; history.back(); return 'async'; }
   const v = ui.view === 'add' ? 'people' : ui.view;
   setTab(v);
   if (nav) nav.kind = 'back';
 }
-function resetTransient(){ ui.chip = false; ui.chipPid = null; ui.confirm = null; ui.mark = null; ui.edit = false; ui.adding = false; ui.qrBig = false; copyText = ''; clearChangePw(); marks.clear(); copied.clear(); }
+function resetTransient(){ ui.scan = false; ui.scanPushed = false; review = null; ui.chip = false; ui.chipPid = null; ui.confirm = null; ui.mark = null; ui.edit = false; ui.adding = false; ui.qrBig = false; copyText = ''; clearChangePw(); marks.clear(); copied.clear(); }
 
 /* ---------- shared pieces ---------- */
 /* Offline says it all: it stands in for "Not saved yet" and "Live updates stopped", so only one banner shows. */
@@ -1212,7 +1222,9 @@ function viewMealItems(s, m, sh, sub){
         <button class="icon-btn" id="it-${esc(it.id)}-x" data-act="delItem" data-id="${esc(it.id)}" aria-label="Remove ${esc(it.name)}">${icon('trash', 20)}</button></div>
         <div class="mrow-2"><span class="money-in"><span aria-hidden="true">₱</span><input type="text" inputmode="decimal" id="it-${esc(it.id)}-p" aria-label="Price of ${esc(it.name)}" data-ch="itemPrice" data-id="${esc(it.id)}" value="${plain(it.price)}" placeholder="Price" autocomplete="off" enterkeyhint="done"></span>
         <button class="tog" id="it-${esc(it.id)}-s" data-act="toggleShared" data-id="${esc(it.id)}" aria-pressed="${!!it.shared}">${it.shared ? icon('check', 18) : ''}Shared</button></div></li>`).join('');
-    const body = detailsCard(m) + modeSeg(m) + `<section class="card pad"><h2>What was on the table</h2>
+    // Scanning sits just above the menu editor, or first of all while the menu is still empty.
+    const scan = scanCard(cur, m);
+    const body = (items.length ? '' : scan) + detailsCard(m) + modeSeg(m) + (items.length ? scan : '') + `<section class="card pad"><h2>What was on the table</h2>
       <p class="muted small">Shared items are split between whoever had some.</p>
       ${rows ? `<ul class="menu">${rows}</ul>` : ''}
       <div class="additem"><input type="text" id="new-item-name" data-keep data-enter="addItem" data-next="new-item-price" maxlength="80" aria-label="New item name" placeholder="Add an item" autocomplete="off" enterkeyhint="next">
@@ -1596,7 +1608,10 @@ function screenOf(){
     const meal = ui.mealId && s.meals.find(m => m.id === ui.mealId);
     const person = ui.person && s.people.find(p => p.id === ui.person);
     open = ui.view === 'expenses' && meal;
+    // The receipt review belongs to one items expense; if that expense went or changed mode, so does the review.
+    if (ui.scan && !(meal && meal.mode === 'items' && review && review.mealId === meal.id)){ ui.scan = false; review = null; }
     if (ui.view === 'add') out = viewAdd(s);
+    else if (ui.scan) out = viewReview(s, meal);
     else if (ui.view === 'expenses') out = meal ? viewMeal(s, meal) : viewExpenses(s);
     else if (ui.view === 'trip') out = viewTrip(s);
     else out = person ? viewPerson(s, person) : viewPeople(s);
@@ -1788,17 +1803,190 @@ async function readImage(file){
   const data = await new Promise((resolve, reject) => { const fr = new FileReader(); fr.onerror = reject; fr.onload = () => resolve(fr.result); fr.readAsDataURL(file); });
   const img = await imgFrom(data); return { src: img, w: img.naturalWidth, h: img.naturalHeight };
 }
+/* The picture as a JPEG data address with its long edge at most `size` px, on white (for see-through PNGs). */
+function jpegOf(img, size, q){
+  const k = Math.min(1, size / Math.max(img.w, img.h));
+  const w = Math.max(1, Math.round(img.w * k)), h = Math.max(1, Math.round(img.h * k));
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(img.src, 0, 0, w, h);
+  const url = c.toDataURL('image/jpeg', q);
+  c.width = c.height = 0;   // let go of a large canvas straight away (phones keep few of them)
+  return url;
+}
+function dropImage(img){ try { if (img && img.src && typeof img.src.close === 'function') img.src.close(); } catch (e) {} }
 async function qrFromFile(file){
   const img = await readImage(file);
-  for (const [size, q] of [[640, 0.8], [480, 0.7], [360, 0.6]]){
-    const k = Math.min(1, size / Math.max(img.w, img.h));
-    const w = Math.max(1, Math.round(img.w * k)), h = Math.max(1, Math.round(img.h * k));
-    const c = document.createElement('canvas'); c.width = w; c.height = h;
-    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(img.src, 0, 0, w, h);
-    const url = c.toDataURL('image/jpeg', q);
-    if (url.length <= A.LIMITS.qr && QR_OK.test(url)) return url;
-  }
+  try {
+    for (const [size, q] of [[640, 0.8], [480, 0.7], [360, 0.6]]){
+      const url = jpegOf(img, size, q);
+      if (url.length <= A.LIMITS.qr && QR_OK.test(url)) return url;
+    }
+  } finally { dropImage(img); }
   return '';
+}
+
+/* ---------- receipt scanning (owner, items mode, only when /api/me says scan) ----------
+   The photo is shrunk here (long edge 1568 px, JPEG 0.82; 1280 px and 0.75 if that is still too big), sent to
+   /scan, and what comes back opens the review sheet ("#expenses/<mealId>/scan"). Nothing reaches the trip until
+   "Add N items". The review lives in `review` (memory only): every edit goes into it as it is typed, and the sheet is
+   drawn from it, so re-renders and live updates never lose what the owner typed. Leaving the sheet discards it.
+   scanUi is the card's state for one expense: busy (with `slow` after 8 seconds), an error, or unreadable. */
+const SCAN_B64_MAX = 1400000;
+const SCAN_FAIL = 'The receipt could not be read just now. Try again, or type the items in.';
+const SCAN_SLOW_MS = 8000;
+let scanUi = { key: '', busy: false, slow: false, err: '', unreadable: false, req: 0 };
+let scanSeq = 0;
+let review = null;   // {tripId, mealId, rows:[{name, price (text as typed), qty, on, dup}], extra, total, useExtra, useTotal, capped, room}
+function scanUiOf(T, m){
+  const k = T.id + '/' + m.id;
+  if (scanUi.key !== k) scanUi = { key: k, busy: false, slow: false, err: '', unreadable: false, req: 0 };
+  return scanUi;
+}
+const sameName = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+async function receiptImage(file){
+  const img = await readImage(file);
+  try {
+    for (const [size, q] of [[1568, 0.82], [1280, 0.75]]){
+      const url = jpegOf(img, size, q);
+      if (url.startsWith('data:image/jpeg;base64,') && url.length - 23 <= SCAN_B64_MAX) return url;
+    }
+  } finally { dropImage(img); }
+  return '';
+}
+/* The server's answer, checked again here: names are cut to the app's limit, amounts must be whole centavos. */
+function scanResult(d){
+  const out = { items: [], extra: 0, total: 0 };
+  const amt = v => Number.isInteger(v) && v > 0 && v <= A.LIMITS.money ? v : 0;
+  if (!d || d.readable === false || !Array.isArray(d.items)) return out;
+  d.items.slice(0, 60).forEach(x => {
+    if (!x || typeof x.name !== 'string') return;
+    const name = x.name.replace(/\s+/g, ' ').trim().slice(0, A.LIMITS.text).trim(), price = amt(x.price);
+    const qty = Number.isInteger(x.qty) && x.qty >= 1 && x.qty <= A.LIMITS.qty ? x.qty : 1;
+    if (name && price) out.items.push({ name, price, qty });
+  });
+  out.extra = amt(d.extra); out.total = amt(d.total);
+  return out;
+}
+async function scanAsk(T, file){
+  if (file.type && !/^image\//.test(file.type)) return { err: 'That file is not a photo. Take a photo of the receipt.' };
+  let image = '';
+  try { image = await receiptImage(file); } catch (e) { return { err: 'That photo could not be opened. Try again, or type the items in.' }; }
+  if (!image) return { err: 'That photo is too large. Try again a little further away.' };
+  // The server gives up 40 seconds into a scan (a scan can also wait its turn there first); this waits longer, so
+  // the server's own message arrives.
+  const { res, d } = await sendJson('POST', api(T) + '/scan', { image }, hdr(T), 90000);
+  if (!res) return { err: NET_ERR };
+  if (!res.ok) return { err: typeof d.error === 'string' && d.error && res.status !== 404 ? d.error : SCAN_FAIL };
+  return scanResult(d);
+}
+/* Show the card's new state now. Someone typing in another field is not interrupted: only the card is redrawn (it
+   holds no text fields) and the rest of the screen follows when they leave the field. */
+function scanPaint(T){
+  if (T !== cur) return;
+  if (!typing()) return render();
+  needsRender = true;
+  const el = document.getElementById('scan-card'), m = meal();
+  if (el && m) el.outerHTML = scanCard(T, m);
+}
+async function scanFile(el){
+  pointerDown = false;   // a phone's camera or photo picker can swallow the finger-up event
+  const T = cur, m = meal(), file = el.files && el.files[0];
+  try { el.value = ''; } catch (e) {}   // the same photo can be chosen again
+  if (!file || !T || !m || !T.owner || T.status !== 'ok' || m.mode !== 'items') return;
+  const su = scanUiOf(T, m); if (su.busy) return;
+  const key = su.key, seq = ++scanSeq;
+  Object.assign(su, { busy: true, slow: false, err: '', unreadable: false, req: seq });
+  announce('Reading the receipt.');
+  scanPaint(T);
+  const mine = () => scanUi.key === key && scanUi.req === seq;
+  const slow = setTimeout(() => { if (mine() && scanUi.busy){ scanUi.slow = true; announce('Still reading. Long receipts take a little longer.'); scanPaint(T); } }, SCAN_SLOW_MS);
+  let out;
+  try { out = await scanAsk(T, file); } catch (e) { out = { err: SCAN_FAIL }; }
+  clearTimeout(slow);
+  // Another expense's card took over meanwhile: this answer is dropped.
+  if (!mine()) return;
+  scanUi.busy = false; scanUi.slow = false;
+  if (T !== cur || T.dead){ return; }
+  const here = ui.view === 'expenses' && ui.mealId === m.id && !ui.scan;
+  const now = here && T.owner && S().meals.find(x => x.id === m.id);
+  if (out.err){ scanUi.err = out.err; announce(out.err); return scanPaint(T); }
+  if (!out.items.length){ scanUi.unreadable = true; announce('That photo could not be read as a receipt.'); return scanPaint(T); }
+  // The owner left the expense while it was reading: the result is not kept.
+  if (!now || now.mode !== 'items') return scanPaint(T);
+  openReview(T, now, out);
+}
+function openReview(T, m, out){
+  // A field being typed in keeps its text: leaving it saves it before the screen changes.
+  const a = document.activeElement; if (a && app.contains(a) && typing()) a.blur();
+  const have = new Set(m.items.map(it => sameName(it.name)));
+  const room = Math.max(0, A.LIMITS.items - m.items.length);
+  let left = room, capped = 0;
+  const rows = out.items.map(x => {
+    const dup = have.has(sameName(x.name));
+    let on = !dup;
+    if (on){ if (left > 0) left--; else { on = false; capped++; } }
+    return { name: x.name, price: plain(x.price), qty: x.qty, on, dup };
+  });
+  review = { tripId: T.id, mealId: m.id, rows, extra: out.extra, total: out.total, useExtra: out.extra > 0, useTotal: out.total > 0, capped, room };
+  ui.scanY = window.scrollY; ui.scan = true;
+  history.pushState(null, '', hashFor()); ui.scanPushed = true;
+  buzz(15); announce(`Read ${plural(rows.length, 'item', 'items')} from the receipt. Check them, then add them.`);
+  navTo('fwd', 0); render();
+}
+function leaveReview(){
+  if (ui.scanPushed){ ui.scanPushed = false; history.back(); return 'async'; }
+  ui.scan = false; review = null;
+  history.replaceState(null, '', hashFor());
+  navTo('back', ui.scanY || 0); render();
+  return 'async';
+}
+/* What is ticked on the review sheet: how many, and their sum (each price times the receipt's count), in centavos. */
+function reviewSum(r){
+  let n = 0, sum = 0;
+  r.rows.forEach(x => { if (x.on){ n++; sum += parseMoney(x.price) * x.qty; } });
+  return { n, sum };
+}
+function reviewBar(r, m){
+  const { n, sum } = reviewSum(r), over = n > Math.max(0, A.LIMITS.items - m.items.length);
+  return inkbar(esc(plural(n, 'item', 'items')), peso(sum),
+    `<button class="btn yellow" id="scan-add" data-act="scanAdd"${!n || over ? ' disabled' : ''}>${n ? esc('Add ' + plural(n, 'item', 'items')) : 'Add items'}</button>`);
+}
+/* The card on an items expense (owner only). Busy shows in place of the button, the same size, so nothing jumps. */
+function scanCard(T, m){
+  if (!scanOn || !T.owner || m.mode !== 'items') return '';
+  const su = scanUiOf(T, m);
+  const file = (id, label, cls) => `<label class="btn ${cls} file-btn" for="${id}">${label}<input type="file" class="sr" id="${id}" accept="image/*" data-ch="scanFile"></label>`;
+  let body;
+  if (su.busy) body = `<div class="scan-busy" id="scan-status">Reading the receipt.</div>
+    ${su.slow ? `<p class="muted small" id="scan-slow">Still reading. Long receipts take a little longer.</p>` : ''}`;
+  else if (su.unreadable) body = `<p class="scan-msg" id="scan-unreadable"><strong>That photo could not be read as a receipt.</strong> <span class="muted">Try again with the whole receipt in the frame, or type the items in.</span></p>
+    <div class="btn-row">${file('scan-file', icon('camera', 22) + 'Try again', 'main')}<button class="btn" id="scan-type" data-act="scanType">Type them in</button></div>`;
+  else body = `${su.err ? `<p class="bad small" id="scan-err">${esc(su.err)}</p>` : ''}${file('scan-file', icon('camera', 22) + 'Scan a receipt', 'main scan-btn')}`;
+  return `<section class="card pad scan" id="scan-card"${su.busy ? ' aria-busy="true"' : ''}>
+    ${su.busy || su.unreadable ? '' : `<p class="muted">Take a photo of the receipt. Alip lists the items and prices for you to check.</p>`}
+    ${body}<p class="muted small" id="scan-privacy">The photo is sent to Anthropic to be read. Alip does not keep it.</p></section>`;
+}
+/* The review sheet: one row per item read (tick, name, price of one, the receipt's count), then the bill totals. */
+function viewReview(s, m){
+  const r = review, room = Math.max(0, A.LIMITS.items - m.items.length), { n } = reviewSum(r);
+  const rows = r.rows.map((x, i) => {
+    const notes = [x.qty > 1 ? `<span id="sc-${i}-q">x${x.qty} on the receipt</span>` : '', x.dup ? `<span class="pen" id="sc-${i}-d">Already on the menu</span>` : ''].filter(Boolean).join('');
+    return `<li class="scrow${x.on ? '' : ' off'}">
+      <label class="tick" for="sc-${i}-on"><input type="checkbox" id="sc-${i}-on" data-ch="scanTick" data-i="${i}"${x.on ? ' checked' : ''}><span class="sr">Add ${esc(x.name || 'this item')}</span></label>
+      <div class="scrow-f"><input type="text" id="sc-${i}-n" data-scan="name" data-ch="scanEdit" data-i="${i}" aria-label="Item name" maxlength="${A.LIMITS.text}" value="${esc(x.name)}" autocomplete="off" enterkeyhint="done">
+        <div class="scrow-2"><span class="money-in"><span aria-hidden="true">₱</span><input type="text" inputmode="decimal" id="sc-${i}-p" data-scan="price" data-ch="scanEdit" data-i="${i}" aria-label="Price of one" value="${esc(x.price)}" placeholder="Price" autocomplete="off" enterkeyhint="done"></span>
+        ${notes ? `<span class="scrow-n">${notes}</span>` : ''}</div></div></li>`;
+  }).join('');
+  const tot = (id, label, amount, k, on) => `<div class="scx-row"><span class="scx-t" id="${id}">${label}: <span class="num strong">${peso(amount)}</span></span>
+    <label class="check" for="${id}-use"><input type="checkbox" id="${id}-use" data-ch="scanUse" data-k="${k}" aria-describedby="${id}"${on ? ' checked' : ''}> Use for the bill check</label></div>`;
+  const totals = r.extra || r.total ? `<section class="card pad scx" id="scan-totals">${r.extra ? tot('scan-extra', 'Service charge and tax', r.extra, 'extra', r.useExtra) : ''}${r.total ? tot('scan-total', 'Receipt total', r.total, 'total', r.useTotal) : ''}</section>` : '';
+  let fit = '';
+  if (n > room) fit = `<p class="bad small" id="scan-fit">Only ${plural(room, 'more item fits', 'more items fit')} on this expense. Untick ${n - room} before you add them.</p>`;
+  else if (r.capped) fit = `<p class="small strong" id="scan-fit">Only ${plural(r.room, 'more item fits', 'more items fit')} on this expense, so ${plural(r.capped, 'item is', 'items are')} left unticked.</p>`;
+  const head = subTop('Back to ' + (m.name || 'the expense'), 'Check the receipt', m.name || 'Expense');
+  return { cls: '', html: `${head}<main class="stack">
+    <section class="card pad scan-list"><h2>${plural(r.rows.length, 'item', 'items')} on the receipt</h2><ul class="scanlist">${rows}</ul></section>
+    ${totals}${fit}<p class="scan-note" id="scan-note">Check the names and prices against the receipt before you add them.</p></main>${reviewBar(r, m)}`, bar: true };
 }
 
 /* ---------- actions ---------- */
@@ -1983,6 +2171,33 @@ const acts = {
     }
   },
   claimCancel(d){ dispatch({ type: 'claimCancel', id: d.id }); },
+  /* Every ticked row becomes an item (a new id, the name and price as edited), then one mealSet for the ticked totals. */
+  scanAdd(){
+    const r = review, m = meal(); if (!r || !m || !cur.owner || r.mealId !== m.id) return;
+    const rows = r.rows.map((x, i) => Object.assign({ i }, x)).filter(x => x.on);
+    if (!rows.length) return;
+    const room = Math.max(0, A.LIMITS.items - m.items.length);
+    if (rows.length > room){ toast(`Only ${plural(room, 'more item fits', 'more items fit')} on this expense.`); return; }
+    const named = x => x.name.replace(/\s+/g, ' ').trim().slice(0, A.LIMITS.text).trim();
+    const blank = rows.find(x => !named(x));
+    if (blank){ toast('Give every ticked item a name.'); render(); focusId('sc-' + blank.i + '-n'); return 'async'; }
+    const ops = rows.map(x => ({ type: 'itemAdd', meal: m.id, id: uid(), name: named(x), price: parseMoney(x.price) }));
+    const set = { type: 'mealSet', meal: m.id };
+    if (r.extra && r.useExtra) set.extra = r.extra;
+    if (r.total && r.useTotal) set.paid = r.total;
+    if ('extra' in set || 'paid' in set) ops.push(set);
+    if (!dispatch(ops)) return;
+    buzz(15); ui.edit = true;
+    toast(`Added ${plural(rows.length, 'item', 'items')} from the receipt.`);
+    return leaveReview();
+  },
+  scanType(){
+    const m = meal(); if (m && cur) scanUiOf(cur, m).unreadable = false;
+    ui.edit = true; render();
+    const el = document.getElementById('new-item-name');
+    if (el){ el.scrollIntoView({ block: 'center', behavior: reduced() ? 'auto' : 'smooth' }); el.focus({ preventScroll: true }); }
+    return 'async';
+  },
   qrDel(){ qrState = { msg: '', bad: false, busy: false }; dispatch({ type: 'gcash', qr: '' }); },
   qrBig(){ ui.qrBig = !ui.qrBig; },
   /* Remind everyone: the server sends it to every phone with notifications on while the text goes to the group chat
@@ -2074,6 +2289,10 @@ const changes = {
   personName(d, v){ if (v.trim()) dispatch({ type: 'personName', pid: d.pid, name: v.trim() }); },
   gcashName(d, v){ dispatch({ type: 'gcash', name: v.trim() }); },
   gcashNumber(d, v){ dispatch({ type: 'gcash', number: v.trim() }); },
+  scanFile(d, v, el){ scanFile(el); return 'async'; },
+  scanTick(d, v, el){ const x = review && review.rows[+d.i]; if (x){ x.on = !!el.checked; buzz(8); } },
+  scanUse(d, v, el){ if (!review) return; if (d.k === 'extra') review.useExtra = !!el.checked; else if (d.k === 'total') review.useTotal = !!el.checked; },
+  scanEdit(d, v, el){ scanTyped(el, true); },
   async qrFile(d, v, el){
     pointerDown = false;   // a phone's photo picker can swallow the finger-up event
     const f = el.files && el.files[0]; if (!f) return;
@@ -2100,7 +2319,7 @@ app.addEventListener('click', e => {
 app.addEventListener('change', e => {
   const el = e.target.closest('[data-ch]'); if (!el) return;
   const fn = changes[el.dataset.ch]; if (!fn) return;
-  fn(el.dataset, el.value, el);
+  if (fn(el.dataset, el.value, el) === 'async') return;
   setTimeout(() => { if (pointerDown) forceRender = true; else render(); }, 0);
 });
 document.addEventListener('keydown', e => {
@@ -2117,7 +2336,16 @@ app.addEventListener('keydown', e => {
   // Enter in a field that saves on change commits it, the same as leaving the field.
   if (e.target.matches('input[data-ch]:not([type=file])')){ e.preventDefault(); e.target.blur(); }
 });
-app.addEventListener('input', e => { const k = PW_FIELDS[e.target.id]; if (k) pw[k] = e.target.value; });
+app.addEventListener('input', e => { const k = PW_FIELDS[e.target.id]; if (k) pw[k] = e.target.value; if (e.target.dataset && e.target.dataset.scan) scanTyped(e.target); });
+/* A review field keeps what is typed in `review` at once; the ink bar follows without rebuilding the field.
+   On leaving the field (`quiet`) the bar is left alone: the tap that moved focus may be on its button. */
+function scanTyped(el, quiet){
+  const x = review && review.rows[+el.dataset.i]; if (!x) return;
+  if (el.dataset.scan === 'name') x.name = el.value; else if (el.dataset.scan === 'price') x.price = el.value;
+  if (quiet) return;
+  const m = meal(), bar = app.querySelector('.inkbar');
+  if (m && bar && ui.scan) bar.outerHTML = reviewBar(review, m);
+}
 app.addEventListener('submit', e => {
   e.preventDefault();
   if (e.target.id === 'acct-form') submitAccount();

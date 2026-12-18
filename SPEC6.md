@@ -69,7 +69,7 @@ Turning the reply into the response (pure function, exported for tests):
 - Keep at most 60 items. For each: name must be a non-empty string (trim, collapse whitespace, cut to 60 chars);
   qty = a whole number from 1 to 99 (round; default 1); price = round(unit_price * 100) when that is a finite number
   above 0, else round(line_total * 100 / qty); drop the item when price is not an integer from 1 to 100,000,000.
-- extra = max(0, round((service_charge + tax_added - discount) * 100)) using 0 for anything not a finite number,
+- extra = max(0, round((service_charge + tax_added - abs(discount)) * 100)) using 0 for anything not a finite number,
   capped at 100,000,000. total likewise from `total`.
 - `readable` is false when the model said so or when no item survived.
 `scanner` option: `async (base64, mediaType) => replyText` replaces the real fetch in tests. No test touches the network.
@@ -85,7 +85,7 @@ stored by Alip, that it costs API usage per scan, and that the server needs outb
 ## Client
 - Shown only to the owner, only when /api/me says `scan: true`, on expenses in `items` mode: a "Scan a receipt" button on
   the items setup screen (above the menu editor) and, when the menu is still empty, as the first card on the tally screen.
-- Tapping it opens the camera or photo picker (`<input type="file" accept="image/*" capture="environment">` inside a
+- Tapping it opens the camera or photo picker (`<input type="file" accept="image/*">`, no `capture`, so a photo already in the library can be used, inside a
   label, the same pattern as the GCash QR). The photo is drawn to a canvas with the long edge at most 1568 px and
   exported as JPEG quality 0.82 (reuse the existing image reading helper); if the base64 is over 1,400,000 chars, retry at
   1280 px and 0.75.
