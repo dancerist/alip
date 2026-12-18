@@ -4,11 +4,13 @@ Track what friends owe you across a trip. You make the trip, add expenses (meals
 groceries), and share one link. Friends open it, tap their name and tally what they had. Friends never sign up;
 the payer can make an account to keep their trips (see Accounts below).
 
-No npm packages: it needs only Node 22.13 or newer (for the built-in `node:sqlite`).
+It needs Node 22.13 or newer (for the built-in `node:sqlite`) and one npm package, `web-push` (pinned in
+`package-lock.json`), for notifications.
 
 ## Run it on your computer
 
 ```sh
+npm ci               # once, and again whenever package-lock.json changes
 npm start            # or: node server.js
 ```
 
@@ -22,6 +24,7 @@ Settings (environment variables):
 | `PORT` | `3000` | Port to listen on. |
 | `DATA_DIR` | `./data` | Folder for the database file `alip.db`. |
 | `TRUST_PROXY` | off | Set to `1` when running behind a proxy, so rate limits use the visitor's address from `x-forwarded-for`. |
+| `PUBLIC_URL` | unset | The app's real address, for example `https://alip.example.com`. See "The app's address" below. |
 
 ## Files
 
@@ -29,6 +32,7 @@ Settings (environment variables):
 |---|---|
 | `server.js` | The whole server. Serves every file under `public/` (the list is read once at start, so restart after adding files). |
 | `shared.js` | Money maths and the rules for every change, run by both the server and the browser. |
+| `notify.js` | Decides who gets which notification and what it says. The server only delivers. |
 | `public/` | The app: `index.html`, `app.js`, `app.css`, `fonts/`, `icons/`, `manifest.webmanifest` and `sw.js`. |
 | `tools/make-icons.js` | Draws the app icons. Not part of the running app. |
 
@@ -68,13 +72,26 @@ npm test             # or: node --test
 3. Ports exposed: **3000**. Add your domain; Coolify's proxy handles HTTPS (needed for offline use and installing).
 4. Persistent storage: add a volume mounted at **`/data`**. Without it every redeploy wipes all trips.
 5. Environment variables: add **`TRUST_PROXY=1`**. Coolify's proxy sits in front of the app, so without this
-   every visitor looks like the same address and they would share one rate limit.
+   every visitor looks like the same address and they would share one rate limit. Add **`PUBLIC_URL`** too
+   (see below).
 6. Deploy. The container reports healthy once `/healthz` answers `ok`.
 
 The app runs as a non-root user (uid 1000). If you mount a host folder instead of a Docker volume, make sure
 uid 1000 can write to it.
 
 Live updates use server-sent events, which work through Coolify's proxy as is.
+
+The image installs the dependencies with `npm ci --omit=dev` from `package-lock.json`; `node_modules` is never
+copied in from your machine.
+
+### The app's address
+
+Set `PUBLIC_URL` to the real address (scheme and host, for example `https://alip.example.com`) so shared links,
+notifications and visitors on an old address all use it. When it is set, `/api/me` reports it to the app as
+`site` so copied links use it, and a page (`/` or `/t/...`) opened on any other host name (an old sslip.io
+address, say) is redirected there with its path kept; the browser carries the `#k=` or `#me=` part across by
+itself, so saved owner links keep working. API calls, static files and `/healthz` are never redirected. A value
+that is not a valid `http://` or `https://` address is ignored (and logged once at start).
 
 ## Backups
 
@@ -92,6 +109,36 @@ Or stop the app and copy `alip.db` together with any `alip.db-wal` and `alip.db-
 To restore, stop the app, put the copy back as `/data/alip.db` (removing any old `-wal` and `-shm` files) and start it.
 
 Each trip's owner key is stored only as a hash, so a backup does not reveal the owner links.
+
+## Notifications
+
+Owners and friends can turn on notifications per trip (a claim, a confirmed payment, a new expense on their tab,
+a finished tally, a reminder). They are standard Web Push: the server encrypts each message and posts it to the
+push service of the phone's browser (Google, Apple, Mozilla or Microsoft), which delivers it.
+
+What is stored, in the same `alip.db`:
+
+- `meta`: the VAPID key pair that identifies this server to the push services. It is **generated once, on the first
+  start, and kept in the SQLite file**. The private half is never logged or sent anywhere. **If the database is
+  lost or replaced by one without it, every phone's subscription stops working** and people have to turn
+  notifications on again; restoring a backup brings the keys back with it.
+- `push_subs`: one row per phone per trip: the push service address the browser gave, its two encryption keys,
+  who it is for (`owner` or a person on the trip), when it was made, and the site address it was made on. No
+  names, emails or tokens. A phone that the push service reports as gone (404 or 410) is deleted; removing a person
+  or deleting a trip deletes theirs.
+
+Things to know:
+
+- **`PUBLIC_URL`** (an `https://` address) is used as the contact address in every push and as the page a tap
+  opens. Without it, each phone uses the address it subscribed on.
+- The server needs **outbound HTTPS** to the push services (`*.googleapis.com`, `*.push.apple.com`,
+  `*.mozilla.com`, `*.mozilla.net`, `*.windows.com`, `*.microsoft.com`). It only ever posts to those hosts, never
+  follows redirects, and never sends from inside a request: a failed push is dropped and never affects the app.
+- Browsers only allow notifications on **HTTPS** (or `localhost`).
+- **iPhone and iPad** only get them when Alip has been added to the home screen and opened from there
+  (iOS 16.4 or newer). In Safari itself they are not available.
+- Limits: at most 20 phones per person per trip, 300 per trip, 40 notifications per phone per hour, reminders
+  6 per hour per trip.
 
 ## Accounts
 
@@ -113,7 +160,7 @@ the request was HTTPS and mark the cookie `Secure`. Over plain `http://` the coo
 travel unencrypted. The proxy must pass the browser's `Host` header through unchanged (Coolify's does): changes
 sent from a page whose address differs from `Host` are refused as coming from another site.
 
-Backups need nothing new: accounts and sessions are in `alip.db`, so the backup steps above cover them.
+Backups need nothing new: accounts, sessions and notification keys are in `alip.db`, so the backup steps above cover them.
 Restoring an old backup also restores the sessions from that time.
 
 To remove an account by hand (for example when someone asks to be deleted), stop the app or use the

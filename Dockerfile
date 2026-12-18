@@ -6,7 +6,12 @@ ENV NODE_ENV=production \
     NODE_OPTIONS=--disable-warning=ExperimentalWarning
 
 WORKDIR /app
-COPY package.json shared.js server.js ./
+
+# Dependencies first, exactly as locked, so this layer is reused until package-lock.json changes.
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
+
+COPY shared.js notify.js server.js ./
 COPY public/ ./public/
 
 # The image's built-in "node" user (uid 1000) owns the data folder; the app never runs as root.

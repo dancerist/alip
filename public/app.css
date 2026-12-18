@@ -14,7 +14,7 @@
 :root{
   --ground:#F2F4F8; --surface:#FFFFFF; --ink:#131A3A; --muted:#5A6282; --line:#E6E9F2;
   --yellow:#FFD60A; --on-yellow:#131A3A; --pen:#2B45E0; --owes:#D7263D; --paid:#0F7B55; --zero:#7F88A8;
-  --soft:#F2F4F8; --dash:#B9C0D6; --pen-wash:#E8ECFD; --paid-wash:#DDF3E9;
+  --soft:#F2F4F8; --dash:#B9C0D6; --pen-wash:#E8ECFD; --paid-wash:#DDF3E9; --on-owes:#FFFFFF;
   --btn:#131A3A; --on-btn:#FFFFFF; --bar:#131A3A; --bar-ink:#FFFFFF; --bar-muted:#C9CFE6;
   --shadow:0 6px 16px rgba(19,26,58,.22); --track:rgba(19,26,58,.16);
   --font:"Bricolage Grotesque",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
@@ -24,7 +24,7 @@
   :root:not([data-theme="light"]){
     --ground:#0E1330; --surface:#1A2147; --ink:#EEF1FF; --muted:#A7B0D6; --line:#2A3366;
     --pen:#8FA3FF; --owes:#FF6B7D; --paid:#4FD1A1; --zero:#6F7AA6;
-    --soft:#242C5A; --dash:#3D4884; --pen-wash:#232C66; --paid-wash:#123A33;
+    --soft:#242C5A; --dash:#3D4884; --pen-wash:#232C66; --paid-wash:#123A33; --on-owes:#0E1330;
     --btn:#EEF1FF; --on-btn:#0E1330; --bar:#232B5C; --bar-ink:#EEF1FF; --bar-muted:#C2C9EA;
     --shadow:0 6px 16px rgba(0,0,0,.45);
     color-scheme:dark;
@@ -34,7 +34,7 @@
 :root[data-theme="dark"]{
     --ground:#0E1330; --surface:#1A2147; --ink:#EEF1FF; --muted:#A7B0D6; --line:#2A3366;
     --pen:#8FA3FF; --owes:#FF6B7D; --paid:#4FD1A1; --zero:#6F7AA6;
-    --soft:#242C5A; --dash:#3D4884; --pen-wash:#232C66; --paid-wash:#123A33;
+    --soft:#242C5A; --dash:#3D4884; --pen-wash:#232C66; --paid-wash:#123A33; --on-owes:#0E1330;
     --btn:#EEF1FF; --on-btn:#0E1330; --bar:#232B5C; --bar-ink:#EEF1FF; --bar-muted:#C2C9EA;
     --shadow:0 6px 16px rgba(0,0,0,.45);
     color-scheme:dark;
@@ -413,6 +413,37 @@ select:focus-visible{border-color:var(--pen);outline:none}
 .wchip{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:0 14px 0 6px;border-radius:999px;border:2px solid var(--line);background:none;font-size:15px;font-weight:600;color:var(--ink)}
 .wchip[aria-pressed="true"]{border-color:var(--ink);background:var(--soft)}
 .install{gap:10px}
+.install:focus{outline:none}
+.install:focus-visible{outline:3px solid var(--pen);outline-offset:2px;border-radius:22px}
+/* Notifications card: a bell, one line on what this phone gets, one button. */
+.notif{gap:10px}
+.notif-h{display:flex;align-items:center;gap:12px}
+.notif-ic{width:44px;height:44px;flex-shrink:0;border-radius:12px;background:var(--pen-wash);color:var(--pen);display:inline-flex;align-items:center;justify-content:center}
+.notif-on{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.notif-ok{display:inline-flex;align-items:center;gap:6px;color:var(--paid);font-weight:700;font-size:17px}
+.notif-ok .ic{stroke-width:2.6}
+.notif-on .btn{flex-shrink:0}
+.btn.is-waiting{opacity:.75}
+
+/* ---------- swipe rows: the row slides left over its actions; More opens the same actions ---------- */
+.swipe{position:relative;overflow:hidden}
+.sw-row{position:relative;z-index:1;display:flex;align-items:center;min-width:0;overflow:hidden;background:var(--surface);touch-action:pan-y}
+.sw-row .xrow-n,.sw-row .xrow-s,.sw-row .pl-t>*{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* Asking "for good?": the wider buttons take the kind icon's and the amount's room, never the name's. */
+.swipe.asking .kicon,.swipe.asking .xrow-a,.swipe.asking .more{display:none}
+.sw-row>.xrow{flex:1 1 auto;min-width:0;border-bottom:0}
+.sw-row .more{color:var(--muted)}
+.sw-acts{position:absolute;top:0;right:0;bottom:0;display:flex;align-items:center;gap:6px;padding-left:8px}
+.sa{min-height:44px;height:calc(100% - 12px);max-height:56px;padding:0 12px;border:0;border-radius:12px;background:var(--soft);color:var(--ink);font-size:15px;font-weight:700;white-space:nowrap}
+.sa.danger{background:var(--owes);color:var(--on-owes)}
+.swipe :focus-visible{outline-offset:-3px}
+.swipe.dragging .xrow{transform:none!important;filter:none!important;background-color:transparent!important}
+.swipe.dragging .xrow-n{text-decoration:none!important}
+.list>li>.swipe{border-bottom:1px solid var(--line)}
+.list>li:last-child>.swipe{border-bottom:0}
+.paylist li>.swipe{flex:1 1 auto;min-width:0;align-self:stretch}
+.paylist .sw-row{gap:10px;min-height:56px}
+.sa:not(:disabled):active{filter:brightness(.93)}
 .install-h{display:flex;align-items:center;gap:12px}
 .steps{margin:6px 0 0;padding-left:22px;display:flex;flex-direction:column;gap:4px}
 .copybox textarea{font-weight:400}
@@ -476,6 +507,7 @@ button,.btn,.tab,nav,.tabbar,.inkbar .btn,.xrow,.prow,.rowbtn,.icard,.pcard,.kca
   .toast{transition:opacity .18s ease,transform .18s ease,visibility 0s linear .18s}
   .toast.show{transition:opacity .18s ease,transform .18s cubic-bezier(.2,.8,.2,1),visibility 0s}
   .chev{transition:transform .15s}
+  .sw-row.snap{transition:width 160ms cubic-bezier(.2,.8,.2,1)}
   .sp .av{transition:box-shadow .15s}
   .btn:not(:disabled):active,.fab:active,.pill:not(.static):active,.pcard:active,.kcard:active,.icard-b:active,button.icard:active,.wchip:active,.dash:active,.tog:active,.minus:active,.qr-btn:active,.seg button:active,.tab:active,.icon-btn:not(:disabled):active,.link:not(:disabled):active,.sp:active,.fchip-x:active{transform:scale(.97);transition:transform 90ms ease-out,filter 90ms ease-out,background-color 90ms ease-out}
   .xrow:active,.prow:active,.rowbtn:active,.needs:active{transform:scale(.985);transition:transform 90ms ease-out,filter 90ms ease-out,background-color 90ms ease-out}

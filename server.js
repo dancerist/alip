@@ -1,12 +1,16 @@
 'use strict';
-/* Alip server: zero-dependency Node 22 (node:http + node:sqlite). Trip state only ever changes through
-   Alip.newTrip and Alip.applyOp from shared.js, so the browser and the server agree on every rule. */
+/* Alip server: Node 22 (node:http + node:sqlite), with web-push as its one dependency for notifications.
+   Trip state only ever changes through Alip.newTrip and Alip.applyOp from shared.js, so the browser and the
+   server agree on every rule. Who is told what comes from notify.js; this file only delivers. */
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const net = require('node:net');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const webpush = require('web-push');
 const Alip = require('./shared.js');
+const notify = require('./notify.js');
 
 const MAX_BODY = 400 * 1024;
 const DRAIN_CAP = 4 * 1024 * 1024; // past this we stop reading and drop the connection
@@ -17,6 +21,7 @@ const HOUR = 60 * 60 * 1000;
 const DEFAULT_RATE = {
   create: [20, HOUR], ops: [600, 5 * 60 * 1000],
   login: [10, 15 * 60 * 1000], loginEmail: [10, 15 * 60 * 1000], signup: [5, HOUR], password: [5, HOUR],
+  subscribe: [30, HOUR], remind: [6, HOUR], pushPerSub: [40, HOUR],
 };
 const TRIP_ID = /^[a-z0-9]{16}$/;
 const OWNER_KEY = /^[a-z0-9]{24}$/;
@@ -49,6 +54,28 @@ const TYPES = {
 };
 const IMMUTABLE = /^\/(fonts|icons)\//; // fingerprint-free but never edited in place: rename to change
 
+/* ---------- push ---------- */
+/* The server POSTs to whatever endpoint a browser hands it, so only the browsers' own push services are allowed.
+   Each entry starts with a dot: a hostname must END with it, so "evilgoogleapis.com" never matches. */
+const PUSH_HOSTS = ['.push.apple.com', '.push.services.mozilla.com', '.notify.windows.com'];
+/* Hosts that must match exactly. Chrome and Android deliver through this one; the rest of googleapis.com is not a push service. */
+const PUSH_EXACT_HOSTS = ['fcm.googleapis.com'];
+const PUSH_ENDPOINT_MAX = 1000;
+const PUSH_KEY = /^[A-Za-z0-9_-]+={0,2}$/; // base64url, padding tolerated
+const PUSH_TTL = 86400;
+const PUSH_URGENCY = 'normal';
+const PUSH_IN_FLIGHT = 5;
+const PUSH_BACKLOG = 2000; // queued sends beyond this are dropped rather than held in memory
+const PUSH_TIMEOUT_MS = 15000; // a push service that hangs gives up its slot after this
+const PUSH_PAYLOAD_MAX = 2000; // bytes of JSON; notify.js clips titles and bodies well below this
+const MAX_SUBS_PER_TRIP = 300;
+const MAX_SUBS_PER_ROLE = 20;
+const EXPENSE_READY_MS = 90 * 1000;
+const TALLY_DONE_MS = 45 * 1000;
+const EXPENSE_OPS = new Set(['mealAdd', 'mealSet', 'itemAdd', 'itemSet', 'itemDel']);
+const TALLY_OPS = new Set(['qty', 'none', 'among']);
+const HOST_HEADER = /^(?:[a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::[0-9]{1,5})?$/;
+
 const MSG = {
   notFound: 'That page does not exist.',
   noTrip: 'That trip does not exist. It may have been deleted.',
@@ -72,6 +99,9 @@ const MSG = {
   otherSite: 'That request came from another site.',
   otherAccount: 'This trip already belongs to another account.',
   needKey: 'You need this trip\'s owner link to save it to your account.',
+  badDevice: 'That device cannot get notifications from Alip.',
+  noPerson: 'That person is no longer on this trip.',
+  tooManyDevices: 'Too many phones get notifications for this trip already.',
 };
 
 /* crypto.randomInt is unbiased, so every character is uniform over [a-z0-9]. */
@@ -177,6 +207,81 @@ function normalizeEmail(value) {
 }
 const passwordOk = value => typeof value === 'string' && value.length >= 8 && value.length <= 200;
 
+/* ---------- push: helpers ---------- */
+/* The endpoint string exactly as the browser sent it when it is safe to POST to, else null. Rules: printable
+   ASCII only, at most 1000 chars, https, no user or password, the default port, a hostname (never an IP literal)
+   that ends with one of PUSH_HOSTS on a dot boundary. The string itself is passed on unchanged, and web-push
+   parses it with the same URL parser, so the host checked here is the host it connects to. */
+function checkEndpoint(value) {
+  if (typeof value !== 'string' || !value.length || value.length > PUSH_ENDPOINT_MAX || /[^\x21-\x7e]/.test(value)) return null;
+  let u;
+  try { u = new URL(value); } catch { return null; }
+  if (u.protocol !== 'https:' || u.username || u.password || u.port !== '') return null;
+  const host = u.hostname.toLowerCase();
+  if (!host || host.startsWith('[') || net.isIP(host)) return null;
+  return PUSH_EXACT_HOSTS.includes(host) || PUSH_HOSTS.some(suffix => host.length > suffix.length && host.endsWith(suffix)) ? value : null;
+}
+
+/* {endpoint, p256dh, auth} from a browser's PushSubscription JSON, or null. */
+function checkSubscription(sub) {
+  if (!sub || typeof sub !== 'object' || Array.isArray(sub) || !sub.keys || typeof sub.keys !== 'object') return null;
+  const endpoint = checkEndpoint(sub.endpoint);
+  const { p256dh, auth } = sub.keys;
+  const key = (v, min, max) => typeof v === 'string' && v.length >= min && v.length <= max && PUSH_KEY.test(v);
+  if (!endpoint || !key(p256dh, 80, 100) || !key(auth, 16, 32)) return null;
+  return { endpoint, p256dh, auth };
+}
+
+/* "https://<Host>" for the request, or null when the Host header is missing or odd. */
+function hostOrigin(req) {
+  const host = normalHost(req.headers.host);
+  if (!host) return null;
+  try { return new URL('https://' + host).origin; } catch { return null; }
+}
+
+/* PUBLIC_URL (or the publicUrl option) as an origin ("https://alip.example.com": scheme and host, no path, no
+   trailing slash), or null when it is unset or not a valid http(s) URL (then it is ignored). */
+function siteOriginFrom(value) {
+  if (value === undefined || value === null || value === '') return null;
+  let u;
+  try { u = new URL(String(value)); } catch { return null; }
+  if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password || !u.hostname) return null;
+  return u.origin;
+}
+
+/* A Host header lowercased, with a default port (80 or 443) dropped; null when missing or malformed. */
+function normalHost(value) {
+  const host = String(value || '').toLowerCase();
+  if (!HOST_HEADER.test(host)) return null;
+  return host.replace(/:(80|443)$/, '');
+}
+
+/* The VAPID key pair: made once with web-push and kept in the meta table for ever. INSERT OR IGNORE keeps the
+   first pair if two processes start on a fresh file at once. Never logged, never returned except the public half. */
+function loadVapid(store) {
+  let row = store.metaGet.get('vapid');
+  if (!row) {
+    const keys = webpush.generateVAPIDKeys();
+    store.metaInsert.run('vapid', JSON.stringify({ publicKey: keys.publicKey, privateKey: keys.privateKey }));
+    row = store.metaGet.get('vapid');
+  }
+  let keys = null;
+  try { keys = JSON.parse(row.value); } catch {}
+  const ok = v => typeof v === 'string' && /^[A-Za-z0-9_-]{20,200}$/.test(v);
+  if (!keys || !ok(keys.publicKey) || !ok(keys.privateKey)) throw new Error('The stored notification keys are damaged.');
+  return { publicKey: keys.publicKey, privateKey: keys.privateKey };
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); timer.unref(); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/* The real send. Options are web-push's own: TTL, urgency, timeout and vapidDetails. https.request never follows
+   redirects, and no proxy or agent is passed. */
+const webPushSender = (subscription, payload, options) => webpush.sendNotification(subscription, payload, options);
+
 function sendJson(res, status, body) {
   if (res.headersSent) return res.destroy();
   const text = JSON.stringify(body);
@@ -184,7 +289,8 @@ function sendJson(res, status, body) {
   res.end(text);
 }
 
-function readJson(req) {
+/* allowEmpty: an empty body reads as {} (for requests whose fields are all optional). */
+function readJson(req, allowEmpty = false) {
   return new Promise((resolve, reject) => {
     if (Number(req.headers['content-length']) > DRAIN_CAP) return reject(httpError(413, MSG.tooBig));
     let size = 0, chunks = [], tooBig = false;
@@ -195,6 +301,7 @@ function readJson(req) {
     });
     req.on('end', () => {
       if (tooBig) return reject(httpError(413, MSG.tooBig));
+      if (allowEmpty && size === 0) return resolve({});
       try {
         const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('not an object');
@@ -221,6 +328,15 @@ function openDatabase(dataDir) {
   if (!columns.includes('owner_user_id')) db.exec('ALTER TABLE trips ADD COLUMN owner_user_id TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS trips_owner ON trips (owner_user_id)');
   db.exec('CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id)');
+  db.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  // origin: "https://<Host>" of the request that subscribed; the VAPID subject and click target when PUBLIC_URL is unset.
+  db.exec(`CREATE TABLE IF NOT EXISTS push_subs (
+    endpoint TEXT NOT NULL, trip_id TEXT NOT NULL, role TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+    created_at TEXT NOT NULL, origin TEXT NOT NULL DEFAULT '', PRIMARY KEY (endpoint, trip_id))`);
+  if (!db.prepare('PRAGMA table_info(push_subs)').all().some(c => c.name === 'origin')) {
+    db.exec("ALTER TABLE push_subs ADD COLUMN origin TEXT NOT NULL DEFAULT ''");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS push_subs_role ON push_subs (trip_id, role, created_at)');
   return {
     db,
     get: db.prepare('SELECT id, key_hash, state, version, owner_user_id FROM trips WHERE id = ?'),
@@ -241,6 +357,21 @@ function openDatabase(dataDir) {
     deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
     deleteOtherSessions: db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?'),
     deleteExpiredSessions: db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?'),
+    metaGet: db.prepare('SELECT value FROM meta WHERE key = ?'),
+    metaInsert: db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)'),
+    subGet: db.prepare('SELECT role FROM push_subs WHERE endpoint = ? AND trip_id = ?'),
+    subsForRole: db.prepare('SELECT endpoint, p256dh, auth, origin FROM push_subs WHERE trip_id = ? AND role = ? ORDER BY created_at, rowid'),
+    subsCountTrip: db.prepare('SELECT COUNT(*) AS n FROM push_subs WHERE trip_id = ?'),
+    subsCountRole: db.prepare('SELECT COUNT(*) AS n FROM push_subs WHERE trip_id = ? AND role = ?'),
+    subsCountRoleOthers: db.prepare('SELECT COUNT(*) AS n FROM push_subs WHERE trip_id = ? AND role = ? AND endpoint <> ?'),
+    subsDeleteOldest: db.prepare(`DELETE FROM push_subs WHERE rowid IN (SELECT rowid FROM push_subs
+      WHERE trip_id = ? AND role = ? AND endpoint <> ? ORDER BY created_at, rowid LIMIT ?)`),
+    subUpsert: db.prepare(`INSERT INTO push_subs (endpoint, trip_id, role, p256dh, auth, created_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (endpoint, trip_id) DO UPDATE SET role = excluded.role, p256dh = excluded.p256dh, auth = excluded.auth,
+      created_at = excluded.created_at, origin = excluded.origin`),
+    subDelete: db.prepare('DELETE FROM push_subs WHERE endpoint = ? AND trip_id = ?'),
+    subsDeleteRole: db.prepare('DELETE FROM push_subs WHERE trip_id = ? AND role = ?'),
+    subsDeleteTrip: db.prepare('DELETE FROM push_subs WHERE trip_id = ?'),
   };
 }
 
@@ -267,8 +398,12 @@ function buildStaticMap(publicDir) {
 const readState = row => Alip.normalize(JSON.parse(row.state));
 
 /* Options: dataDir (required), publicDir, trustProxy, pingMs,
-   rate ({create, ops, login, loginEmail, signup, password}: each [max, ms]),
-   scrypt ({N, r, p}: work factor for NEW password hashes; for tests only, defaults to the production values).
+   rate ({create, ops, login, loginEmail, signup, password, subscribe, remind, pushPerSub}: each [max, ms]),
+   scrypt ({N, r, p}: work factor for NEW password hashes; for tests only, defaults to the production values),
+   publicUrl (PUBLIC_URL: the canonical http(s) address. Reported as `site` by /api/me; pages on any other Host
+     redirect to it; when https it is also the VAPID subject and click target, else each subscriber's Host is used),
+   pushSender ((subscription, payloadString, options) => Promise; replaces web-push, for tests),
+   expenseReadyMs, tallyDoneMs (the two notification debounce delays; for tests).
    Returns an http.Server that is not listening yet; call server.stop() to end streams and close the database. */
 function createServer(options = {}) {
   if (!options.dataDir) throw new Error('createServer needs a dataDir.');
@@ -285,7 +420,17 @@ function createServer(options = {}) {
     crypto.randomBytes(SCRYPT_SALT_BYTES).toString('base64'), crypto.randomBytes(SCRYPT_KEYLEN).toString('base64')].join('$');
   const dummyParsed = parsePasswordRecord(dummyRecord);
   const sessions = new WeakMap(); // request -> its session (or null), looked up once
+  const siteOrigin = siteOriginFrom(options.publicUrl);
+  if (options.publicUrl && !siteOrigin) console.error('PUBLIC_URL is not a valid http(s) address, so it is ignored.');
+  const siteHost = siteOrigin ? normalHost(new URL(siteOrigin).host) : null;
+  // VAPID subjects must be https: an http PUBLIC_URL (local testing) leaves push on each subscriber's Host.
+  const publicOrigin = siteOrigin && siteOrigin.startsWith('https:') ? siteOrigin : null;
+  const pushSender = typeof options.pushSender === 'function' ? options.pushSender : webPushSender;
+  const expenseReadyMs = options.expenseReadyMs === undefined ? EXPENSE_READY_MS : options.expenseReadyMs;
+  const tallyDoneMs = options.tallyDoneMs === undefined ? TALLY_DONE_MS : options.tallyDoneMs;
   const store = openDatabase(options.dataDir);
+  let vapid;
+  try { vapid = loadVapid(store); } catch (err) { store.db.close(); throw err; }
   const streams = new Map(); // trip id -> Set of SSE responses
   let closed = false;
 
@@ -431,12 +576,12 @@ function createServer(options = {}) {
 
   function me(req, res) {
     const s = sessionOf(req);
-    if (!s) return sendJson(res, 200, { user: null, trips: [] });
+    if (!s) return sendJson(res, 200, { user: null, trips: [], site: siteOrigin });
     const trips = store.ownedTrips.all(s.userId).map(t => {
       const at = Number(t.updated_at);
       return { id: t.id, name: typeof t.name === 'string' ? t.name : '', updatedAt: Number.isFinite(at) ? new Date(at).toISOString() : null };
     });
-    sendJson(res, 200, { user: { email: s.email }, trips });
+    sendJson(res, 200, { user: { email: s.email }, trips, site: siteOrigin });
   }
 
   function claimTrip(req, res, id) {
@@ -489,9 +634,111 @@ function createServer(options = {}) {
   const pingTimer = setInterval(() => {
     for (const set of streams.values()) for (const res of set) push(res, ': ping\n\n');
   }, options.pingMs || 25000);
-  const sweepTimer = setInterval(() => { for (const l of Object.values(limits)) l.sweep(); }, 60 * 1000);
+  const sweepTimer = setInterval(() => {
+    for (const l of Object.values(limits)) l.sweep();
+    const old = Date.now() - HOUR;
+    for (const [k, at] of expenseReadyAt) if (at <= old) expenseReadyAt.delete(k);
+  }, 60 * 1000);
   pingTimer.unref();
   sweepTimer.unref();
+
+  /* ---------- push delivery ----------
+     Everything here runs after the response has gone out and catches its own errors: a notification can never
+     delay or fail the request that caused it. */
+  const pushQueue = limitConcurrency(PUSH_IN_FLIGHT);
+  let pushBacklog = 0;
+  const debounces = new Map(); // "trip\nexpense" or "trip\nexpense\npid" -> { timer, fresh }
+  const expenseReadyAt = new Map(); // "trip\nexpense" -> when its last "expense ready" went out
+
+  function payloadFor(note, origin, tripId) {
+    const p = typeof note.path === 'string' && /^[/?#]/.test(note.path) ? note.path : '';
+    const text = JSON.stringify({ title: String(note.title || ''), body: String(note.body || ''), tag: String(note.tag || ''), url: origin + '/t/' + tripId + p });
+    return Buffer.byteLength(text) <= PUSH_PAYLOAD_MAX ? text : null;
+  }
+
+  async function sendOne(tripId, sub, payload, origin) {
+    if (closed) return;
+    const options = { TTL: PUSH_TTL, urgency: PUSH_URGENCY, timeout: PUSH_TIMEOUT_MS,
+      vapidDetails: { subject: origin, publicKey: vapid.publicKey, privateKey: vapid.privateKey } };
+    try {
+      await withTimeout(Promise.resolve().then(() => pushSender({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, payload, options)), PUSH_TIMEOUT_MS + 5000);
+    } catch (err) {
+      const status = err && Number.isInteger(err.statusCode) ? err.statusCode : 0;
+      if (status === 404 || status === 410) { if (!closed) store.subDelete.run(sub.endpoint, tripId); } // the phone unsubscribed
+      else console.error('Push failed:', status || 'no response'); // only the status: never the endpoint or payload
+    }
+  }
+
+  /* Queues one push per device of each note's role. `actor` is the role that caused it and is never told. */
+  function deliver(tripId, notes, actor) {
+    for (const note of notes) {
+      if (closed) return;
+      if (!note || typeof note.to !== 'string' || note.to === actor) continue;
+      for (const sub of store.subsForRole.all(tripId, note.to)) {
+        const origin = publicOrigin || sub.origin;
+        const payload = origin && payloadFor(note, origin, tripId);
+        if (!payload || pushBacklog >= PUSH_BACKLOG || !limits.pushPerSub.take(tripId + ' ' + sub.endpoint)) continue;
+        pushBacklog++;
+        pushQueue(() => sendOne(tripId, sub, payload, origin)).catch(() => {}).finally(() => { pushBacklog--; });
+      }
+    }
+  }
+
+  /* Runs fn on the next turn of the event loop with every error caught and only its kind logged. */
+  function later(fn) {
+    setImmediate(() => {
+      if (closed) return;
+      try { fn(); } catch (err) { console.error('Notification failed:', (err && err.name) || 'unknown error'); }
+    });
+  }
+
+  /* (Re)starts a debounce timer. `fresh` sticks once set until the timer fires. */
+  function debounce(key, ms, fresh, fire) {
+    const prev = debounces.get(key);
+    if (prev) clearTimeout(prev.timer);
+    const entry = { fresh: !!fresh || !!(prev && prev.fresh) };
+    entry.timer = setTimeout(() => {
+      debounces.delete(key);
+      if (closed) return;
+      try { fire(entry); } catch (err) { console.error('Notification failed:', (err && err.name) || 'unknown error'); }
+    }, ms);
+    entry.timer.unref();
+    debounces.set(key, entry);
+  }
+
+  function currentState(tripId) {
+    const row = store.get.get(tripId);
+    return row ? readState(row) : null;
+  }
+
+  /* After the owner stops editing an expense: tell each person it is on their tab. Once per expense per hour,
+     except that a new expense always gets one. The hour only starts once something was actually sent. */
+  function expenseReadyLater(tripId, mealId, fresh) {
+    const key = tripId + '\n' + mealId;
+    debounce(key, expenseReadyMs, fresh, entry => {
+      const last = expenseReadyAt.get(key);
+      if (!entry.fresh && last !== undefined && Date.now() - last < HOUR) return;
+      const state = currentState(tripId);
+      if (!state) return;
+      const notes = notify.expenseReady(state, mealId);
+      if (!notes.length) return;
+      expenseReadyAt.set(key, Date.now());
+      deliver(tripId, notes, 'owner');
+    });
+  }
+
+  /* After a friend stops tallying an expense for one person: tell the owner. */
+  function tallyDoneLater(tripId, mealId, pid) {
+    debounce(tripId + '\n' + mealId + '\n' + pid, tallyDoneMs, false, () => {
+      const state = currentState(tripId);
+      if (state) deliver(tripId, notify.tallyDone(state, mealId, pid), pid);
+    });
+  }
+
+  function forgetTrip(tripId) {
+    store.subsDeleteTrip.run(tripId);
+    for (const [key, entry] of debounces) if (key.startsWith(tripId + '\n')) { clearTimeout(entry.timer); debounces.delete(key); }
+  }
 
   /* ---------- API ---------- */
   async function createTrip(req, res) {
@@ -526,17 +773,110 @@ function createServer(options = {}) {
     const owner = isOwner(req, row);
     // Parsing the stored JSON gives a fresh copy (same effect as structuredClone): nothing is saved unless every op succeeds.
     const state = readState(row);
+    const told = []; // [{notes, actor}] from notify.immediate, one entry per op; only used once the batch is saved
     for (const op of ops) {
+      // A cheap "before" for notify: top-level fields and arrays are copied, the objects inside are shared. applyOp
+      // replaces the claims array (and never edits a claim in place), which is what notify reads from it.
+      const prev = Object.assign({}, state, { people: state.people.slice(), meals: state.meals.slice(),
+        payments: state.payments.slice(), claims: Array.isArray(state.claims) ? state.claims.slice() : [] });
       let err;
       try { err = Alip.applyOp(state, op, owner); } catch { err = { code: 'invalid', message: 'That change could not be read.' }; }
       if (err) throw httpError(err.code === 'forbidden' ? 403 : 400, err.message);
+      try {
+        const notes = notify.immediate(prev, state, op, owner);
+        if (notes.length) told.push({ notes, actor: owner ? 'owner' : op.pid });
+      } catch (e) { console.error('Notification failed:', (e && e.name) || 'unknown error'); }
     }
     const version = row.version + 1;
     const stateJson = JSON.stringify(state);
     const result = store.update.run(stateJson, version, Date.now(), id, row.version);
     if (result.changes !== 1) throw httpError(409, MSG.conflict);
+    // Removed people take their phones with them (before the response, so nothing more reaches them).
+    for (const op of ops) if (op.type === 'personDel' && typeof op.pid === 'string') store.subsDeleteRole.run(id, op.pid);
     sendJson(res, 200, { version, state });
     broadcast(id, version, stateJson);
+    later(() => {
+      for (const t of told) deliver(id, t.notes, t.actor);
+      const created = new Set(ops.filter(op => op.type === 'mealAdd').map(op => op.id));
+      const seen = new Set();
+      for (const op of ops) {
+        if (owner && EXPENSE_OPS.has(op.type)) {
+          const mealId = op.type === 'mealAdd' ? op.id : op.meal;
+          if (!seen.has(mealId)) { seen.add(mealId); expenseReadyLater(id, mealId, created.has(mealId)); }
+        } else if (!owner && TALLY_OPS.has(op.type)) {
+          const key = op.meal + '\n' + op.pid;
+          if (!seen.has(key)) { seen.add(key); tallyDoneLater(id, op.meal, op.pid); }
+        }
+      }
+    });
+  }
+
+  /* ---------- push endpoints ---------- */
+  async function subscribe(req, res, id) {
+    if (!limits.subscribe.take(clientIp(req))) throw httpError(429, MSG.tooManyTries);
+    const body = await readJson(req);
+    const sub = checkSubscription(body.subscription);
+    const origin = hostOrigin(req) || publicOrigin;
+    if (!sub || !origin) throw httpError(400, MSG.badDevice);
+    const row = loadTrip(id);
+    let role;
+    if (body.pid !== undefined && body.pid !== null) {
+      // Same trust as tapping a name in the "Who are you?" list: knowing the trip link is enough.
+      if (typeof body.pid !== 'string' || !readState(row).people.some(p => p.id === body.pid)) throw httpError(400, MSG.noPerson);
+      role = body.pid;
+    } else {
+      if (!isOwner(req, row)) throw httpError(403, MSG.ownerOnly);
+      role = 'owner'; // person ids are 6 to 16 characters, so they can never be "owner"
+    }
+    store.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = store.subGet.get(sub.endpoint, id);
+      // Each role keeps its newest MAX_SUBS_PER_ROLE phones: the oldest make room.
+      const others = store.subsCountRoleOthers.get(id, role, sub.endpoint).n;
+      if (others >= MAX_SUBS_PER_ROLE) store.subsDeleteOldest.run(id, role, sub.endpoint, others - MAX_SUBS_PER_ROLE + 1);
+      // A full trip: the role's own oldest phone makes room; a role with none to give up is refused.
+      if (!existing && store.subsCountTrip.get(id).n >= MAX_SUBS_PER_TRIP) {
+        if (!store.subsDeleteOldest.run(id, role, sub.endpoint, 1).changes) throw httpError(400, MSG.tooManyDevices);
+      }
+      store.subUpsert.run(sub.endpoint, id, role, sub.p256dh, sub.auth, new Date().toISOString(), origin);
+      store.db.exec('COMMIT');
+    } catch (err) {
+      store.db.exec('ROLLBACK');
+      throw err;
+    }
+    sendJson(res, 200, { ok: true, role });
+  }
+
+  async function unsubscribe(req, res, id) {
+    if (!limits.ops.take(clientIp(req))) throw httpError(429, MSG.tooManyOps);
+    const body = await readJson(req);
+    if (typeof body.endpoint !== 'string' || body.endpoint.length > PUSH_ENDPOINT_MAX) throw httpError(400, MSG.badDevice);
+    store.subDelete.run(body.endpoint, id);
+    res.writeHead(204, { 'cache-control': 'no-store' });
+    res.end();
+  }
+
+  /* The owner taps Remind: push notify.reminders to each person's phones. sent: people with at least one phone;
+     missing: people who owe but have none (the client falls back to share or copy for them). */
+  async function remind(req, res, id) {
+    const body = await readJson(req, true);
+    const row = loadTrip(id);
+    if (!isOwner(req, row)) throw httpError(403, MSG.ownerOnly);
+    if (!limits.remind.take(id)) throw httpError(429, MSG.tooManyTries);
+    const state = readState(row);
+    let pid;
+    if (body.pid !== undefined && body.pid !== null) {
+      if (typeof body.pid !== 'string' || !state.people.some(p => p.id === body.pid)) throw httpError(400, MSG.noPerson);
+      pid = body.pid;
+    }
+    const notes = notify.reminders(state, pid);
+    const sent = [], missing = [];
+    for (const note of notes) {
+      if (note.to === 'owner') continue;
+      (store.subsCountRole.get(id, note.to).n > 0 ? sent : missing).push(note.to);
+    }
+    sendJson(res, 200, { sent, missing });
+    later(() => deliver(id, notes.filter(n => sent.includes(n.to)), 'owner'));
   }
 
   function openStream(req, res, id) {
@@ -574,7 +914,11 @@ function createServer(options = {}) {
       if (req.method !== 'GET') throw httpError(405, MSG.method);
       return me(req, res);
     }
-    const m = /^\/api\/trips\/([^/]+)(\/ops|\/events|\/claim)?$/.exec(p);
+    if (p === '/api/push/key') {
+      if (req.method !== 'GET') throw httpError(405, MSG.method);
+      return sendJson(res, 200, { key: vapid.publicKey });
+    }
+    const m = /^\/api\/trips\/([^/]+)(\/ops|\/events|\/claim|\/push|\/remind)?$/.exec(p);
     if (!m) throw httpError(404, MSG.notFound);
     const [, id, sub] = m;
     if (!TRIP_ID.test(id)) throw httpError(404, MSG.noTrip);
@@ -590,6 +934,15 @@ function createServer(options = {}) {
       if (req.method !== 'GET') throw httpError(405, MSG.method);
       return openStream(req, res, id);
     }
+    if (sub === '/push') {
+      if (req.method === 'POST') return subscribe(req, res, id);
+      if (req.method === 'DELETE') return unsubscribe(req, res, id);
+      throw httpError(405, MSG.method);
+    }
+    if (sub === '/remind') {
+      if (req.method !== 'POST') throw httpError(405, MSG.method);
+      return remind(req, res, id);
+    }
     if (req.method === 'GET') {
       const row = loadTrip(id);
       return sendJson(res, 200, { version: row.version, state: readState(row), owner: isOwner(req, row), account: accountOf(req, row) });
@@ -598,6 +951,7 @@ function createServer(options = {}) {
       const row = loadTrip(id);
       if (!isOwner(req, row)) throw httpError(403, MSG.ownerOnly);
       store.remove.run(id);
+      forgetTrip(id);
       res.writeHead(204, { 'cache-control': 'no-store' });
       res.end();
       return endStreams(id, 'event: gone\ndata: {}\n\n');
@@ -610,6 +964,14 @@ function createServer(options = {}) {
   async function serveStatic(req, res, p) {
     if (req.method !== 'GET' && req.method !== 'HEAD') throw httpError(405, MSG.method);
     const shell = p === '/' || /^\/t\/[a-z0-9]{1,32}\/?$/.test(p);
+    // Pages asked for on any other address move to PUBLIC_URL. The browser carries the #fragment (owner key,
+    // #me=) across the redirect itself, so none is put in Location. API, static files and /healthz never move.
+    if (shell && siteHost && normalHost(req.headers.host) !== siteHost) {
+      const q = (req.url || '').indexOf('?');
+      const query = q === -1 ? '' : req.url.slice(q);
+      res.writeHead(302, { location: siteOrigin + p + (/^[\x21-\x7e]*$/.test(query) ? query : ''), 'cache-control': 'no-store' });
+      return res.end();
+    }
     const file = shell ? path.join(publicDir, 'index.html') : staticFiles.get(p);
     if (!file) throw httpError(404, MSG.notFound);
     let body;
@@ -653,6 +1015,8 @@ function createServer(options = {}) {
   server.stop = () => new Promise(resolve => {
     clearInterval(pingTimer);
     clearInterval(sweepTimer);
+    for (const entry of debounces.values()) clearTimeout(entry.timer);
+    debounces.clear();
     for (const id of [...streams.keys()]) endStreams(id);
     const finish = () => {
       if (!closed) { closed = true; store.db.close(); }
@@ -664,12 +1028,13 @@ function createServer(options = {}) {
 }
 
 /* _internal is for the tests only. */
-module.exports = { createServer, _internal: { limitConcurrency, sessionTokenFrom, parsePasswordRecord, DEFAULT_SCRYPT } };
+module.exports = { createServer, _internal: { limitConcurrency, sessionTokenFrom, parsePasswordRecord, DEFAULT_SCRYPT, checkEndpoint, checkSubscription } };
 
 if (require.main === module) {
   const server = createServer({
     dataDir: process.env.DATA_DIR || path.join(__dirname, 'data'),
     trustProxy: process.env.TRUST_PROXY === '1',
+    publicUrl: process.env.PUBLIC_URL,
   });
   const port = Number(process.env.PORT) || 3000;
   server.listen(port, () => console.log(`Alip is listening on port ${port}.`));

@@ -1,8 +1,8 @@
 'use strict';
-/* Alip service worker: keeps the app shell so Alip opens without a connection.
-   Bump VERSION whenever a file in SHELL changes name or is added or removed; old caches are deleted on activate.
-   Trip data (/api/) is never cached or intercepted: it always goes straight to the network. */
-const VERSION = 'alip-v4';
+/* Alip service worker: keeps the app shell so Alip opens without a connection, and shows push notifications.
+   Bump VERSION whenever a file in SHELL changes name or is added or removed, or this file changes; old caches are
+   deleted on activate. Trip data (/api/) is never cached or intercepted: it always goes straight to the network. */
+const VERSION = 'alip-v5';
 const SHELL = [
   '/',
   '/app.css',
@@ -65,4 +65,65 @@ self.addEventListener('fetch', event => {
   }
   if (LONG_LIVED.test(url.pathname)) return event.respondWith(cacheFirst(request));
   if (SHELL.includes(url.pathname)) event.respondWith(networkFirst(request, url.pathname));
+});
+
+/* ---------- notifications ----------
+   The server sends {title, body, tag, url}. A tag lets a newer note replace an older one about the same thing,
+   and renotify makes the replacement buzz again. Something is always shown: a push with nothing usable in it
+   still gets a plain note, because a browser may block pushes for a site that receives them silently. */
+const TRIP_URL = /^\/t\/[a-z0-9]{6,32}\/?$/;
+/* Only addresses on this worker's own origin are ever opened. A trip address from another origin (the server's
+   public address differs from this one, say) keeps its trip path on this origin; anything else opens the start page. */
+function ownUrl(raw){
+  const home = self.location.origin + '/';
+  if (typeof raw !== 'string' || !raw) return home;
+  let u;
+  try { u = new URL(raw, self.location.origin); } catch (e) { return home; }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return home;
+  if (u.origin === self.location.origin) return u.href;
+  return TRIP_URL.test(u.pathname) ? self.location.origin + u.pathname : home;
+}
+function noteFrom(data){
+  let d = {};
+  try { d = data ? data.json() : {}; } catch (e) { try { d = { body: data.text() }; } catch (err) { d = {}; } }
+  if (!d || typeof d !== 'object') d = {};
+  const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+  const title = str(d.title, 120) || 'Alip';
+  const options = {
+    body: str(d.body, 300) || (str(d.title, 120) ? '' : 'Something changed on your trip.'),
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    data: { url: ownUrl(d.url) },
+  };
+  const tag = str(d.tag, 120);
+  if (tag){ options.tag = tag; options.renotify = true; }
+  return { title, options };
+}
+self.addEventListener('push', event => {
+  const n = noteFrom(event.data);
+  event.waitUntil(self.registration.showNotification(n.title, n.options));
+});
+
+/* A tap on a note: an Alip window already on that trip comes to the front (it is live, so it is not reloaded);
+   otherwise an open Alip window goes to the trip; otherwise a new window opens on it. */
+async function openFromNote(url){
+  const target = new URL(ownUrl(url));
+  const wins = (await self.clients.matchAll({ type: 'window', includeUncontrolled: true }))
+    .filter(c => { try { return new URL(c.url).origin === self.location.origin; } catch (e) { return false; } });
+  const path = u => new URL(u).pathname.replace(/\/$/, '') || '/';
+  const same = wins.find(c => path(c.url) === path(target.href));
+  if (same){ try { await same.focus(); } catch (e) {} return same; }
+  for (const c of wins){
+    if (typeof c.navigate !== 'function') continue;
+    try {
+      const moved = await c.navigate(target.href);
+      if (moved){ try { await moved.focus(); } catch (e) {} return moved; }
+    } catch (e) {}
+  }
+  return self.clients.openWindow ? self.clients.openWindow(target.href) : null;
+}
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const url = event.notification.data && event.notification.data.url;
+  event.waitUntil(openFromNote(url).catch(() => {}));
 });

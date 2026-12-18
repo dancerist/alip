@@ -63,6 +63,7 @@ const I = {
   copy: '<rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
   trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>',
   phone: '<rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M10.5 18.5h3"/>',
+  bell: '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>',
 };
 const icon = (name, size, cls) => `<svg class="ic${cls ? ' ' + cls : ''}" width="${size || 24}" height="${size || 24}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${I[name] || ''}</svg>`;
 const wordmark = (tag) => `<${tag} class="wm" ${tag === 'a' ? 'href="/" data-link aria-label="Alip, start page"' : 'aria-label="Alip"'}><span aria-hidden="true">ali<span class="wm-p">p<span class="b1"></span><span class="b2"></span></span></span></${tag}>`;
@@ -117,6 +118,7 @@ function flag(k, v){ try { if (v === undefined) return localStorage.getItem(k) =
    while a password field is on screen its text lives in `pw` (so a re-render does not wipe it) and is cleared
    after a successful submit or when the screen goes. */
 let account = null;          // {email} when signed in
+let site = null;             // the site's own public address from /api/me ("https://alip.nico.ph"), or null
 let acctTrips = [];          // [{id, name, updatedAt}] owned by the account, newest first
 let meStatus = 'loading';    // 'loading' | 'ok' | 'error'
 let meSeq = 0;
@@ -128,12 +130,17 @@ const pw = { acct: '', cur: '', next: '' };
 const PW_FIELDS = { 'acct-pass': 'acct', 'pw-cur': 'cur', 'pw-new': 'next' };
 function clearAcctPw(){ pw.acct = ''; acctUi.err = ''; acctUi.busy = false; showPw = false; }
 function clearChangePw(){ pw.cur = ''; pw.next = ''; pwUi = { open: false, busy: false, err: '' }; showPw = false; }
-async function postJson(url, body, headers){
-  let res = null, d = {};
+async function postJson(url, body, headers){ return sendJson('POST', url, body, headers); }
+/* A JSON request that never throws: `res` is null when the network failed (or `ms` ran out), `d` the parsed answer or {}. */
+async function sendJson(method, url, body, headers, ms){
+  let res = null, d = {}, timer = 0;
+  const ctl = ms && typeof AbortController === 'function' ? new AbortController() : null;
+  if (ctl) timer = setTimeout(() => ctl.abort(), ms);
   try {
-    res = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, headers || {}), body: JSON.stringify(body || {}) });
+    res = await fetch(url, { method, credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, headers || {}), body: JSON.stringify(body || {}), signal: ctl ? ctl.signal : undefined });
     d = res.status === 204 ? {} : (await res.json().catch(() => ({})) || {});
   } catch (e) { res = null; }
+  clearTimeout(timer);
   return { res, d };
 }
 async function loadMe(){
@@ -143,26 +150,56 @@ async function loadMe(){
   if (seq !== meSeq) return account;
   if (res && res.ok && d && typeof d === 'object'){
     account = d.user && typeof d.user.email === 'string' ? { email: d.user.email } : null;
+    site = typeof d.site === 'string' && /^https?:\/\/[^/?#\s]+$/.test(d.site.replace(/\/$/, '')) ? d.site.replace(/\/$/, '') : null;
     acctTrips = account && Array.isArray(d.trips) ? d.trips.filter(t => t && ID_OK.test(t.id)).map(t => ({ id: t.id, name: String(t.name || ''), updatedAt: t.updatedAt })) : [];
     meStatus = 'ok';
   } else if (meStatus === 'loading') meStatus = 'error';
   scheduleRender();
   if (cur) maybeClaim(cur);
+  checkStale();
   return account;
 }
 /* Trips for "Your trips": the account's first, then the ones this browser remembers, no duplicates. */
 function tripList(){
   const seen = new Set(), out = [];
-  if (account) acctTrips.forEach(t => { if (seen.has(t.id)) return; seen.add(t.id); out.push({ id: t.id, name: t.name, sub: 'In your account' }); });
+  if (account) acctTrips.forEach(t => { if (seen.has(t.id)) return; seen.add(t.id); out.push({ id: t.id, name: t.name, sub: 'In your account', owned: true }); });
   loadTrips().forEach(t => {
     if (seen.has(t.id)) return; seen.add(t.id);
-    out.push({ id: t.id, name: t.name, sub: t.key ? 'You started this' : t.acct ? 'In your account' : 'A friend\'s trip' });
+    const gone = staleIds.has(t.id);
+    out.push({ id: t.id, name: t.name, owned: !!(t.key || t.acct), gone,
+      sub: gone ? 'No longer exists' : t.key ? 'You started this' : t.acct ? 'In your account' : 'A friend\'s trip' });
   });
   return out;
 }
-const tripRow = (t, idp) => `<li><a class="xrow" id="${idp}-${esc(t.id)}" href="/t/${esc(t.id)}" data-link>
+/* Saved trips that were deleted elsewhere say so on the start page, so they can be removed. Checked once per page
+   load, at most 10, only for trips the account list does not already vouch for. */
+const staleIds = new Set();
+let staleChecked = false;
+function checkStale(){
+  if (staleChecked || page !== 'home' || meStatus === 'loading') return;
+  staleChecked = true;
+  const have = new Set(account ? acctTrips.map(t => t.id) : []);
+  loadTrips().filter(t => !have.has(t.id)).slice(0, 10).forEach(async t => {
+    try {
+      const res = await fetch('/api/trips/' + encodeURIComponent(t.id), { cache: 'no-store' });
+      if (res.status === 404){ staleIds.add(t.id); if (page === 'home') scheduleRender(); }
+    } catch (e) {}
+  });
+}
+const tripLink = (t, idp, chev) => `<a class="xrow" id="${idp}-${esc(t.id)}" href="/t/${esc(t.id)}" data-link draggable="false">
   <span class="kicon k-trip" aria-hidden="true">${esc(initial(t.name || 'Trip'))}</span>
-  <span class="xrow-t"><span class="xrow-n">${esc(t.name || 'Trip')}</span><span class="xrow-s">${esc(t.sub)}</span></span>${icon('chev', 20, 'chev')}</a></li>`;
+  <span class="xrow-t"><span class="xrow-n">${esc(t.name || 'Trip')}</span><span class="xrow-s${t.gone ? ' owes' : ''}">${esc(t.sub)}</span></span>${chev ? icon('chev', 20, 'chev') : ''}</a>`;
+const tripRow = (t, idp) => `<li>${tripLink(t, idp, true)}</li>`;
+/* The start page's trips: swipe (or More) for Delete on a trip this person owns, Remove for anything else. */
+function homeTripRow(t){
+  const key = 't-' + t.id, id = esc(t.id), ask = swAsk.key === key ? swAsk.kind : '';
+  let acts;
+  if (ask === 'confirm') acts = [{ id: 'sa-del-yes-' + id, act: 'swTripDel', label: 'Delete for good', danger: true, data: { id: t.id } }, { id: 'sa-keep-' + id, act: 'swKeep', label: 'Keep' }];
+  else if (ask === 'forbidden') acts = [{ id: 'sa-rm-' + id, act: 'swTripRemove', label: 'Remove from this phone', data: { id: t.id } }];
+  else if (t.owned && !t.gone) acts = [{ id: 'sa-del-' + id, act: 'swAsk', label: 'Delete', danger: true }];
+  else acts = [{ id: 'sa-rm-' + id, act: 'swTripRemove', label: 'Remove', data: { id: t.id } }];
+  return `<li>${swipeRow(key, t.name || 'Trip', tripLink(t, 'trip', false), acts)}</li>`;
+}
 /* A trip this browser owns by key, opened while signed in and not in any account yet, joins the account quietly. */
 async function maybeClaim(T){
   if (!T || T.claimTried || T.closed || T.dead || T.status !== 'ok' || !account || !T.owner || !T.key || T.account !== 'none') return;
@@ -184,10 +221,13 @@ const liveEl = document.getElementById('live');
 /* ---------- small moments ----------
    The view is rebuilt on every render, so short effects are kept here with the time they started and put back
    on the new elements after each render (with a negative delay, so an animation carries on instead of restarting).
-   copied: button id -> time it copied, so the button reads "Copied" for two seconds through any re-render.
+   copied: button id -> {t, lab, ms}, so the button reads "Copied" (or another short result such as "Sent to their
+   phone") for a moment through any re-render.
+   waiting: button id -> label, for a button whose request is slow to answer ("Sending").
    marks: check marks that drew in once for an event and stay until the screen changes. */
 const fx = new Map();
 const copied = new Map();
+const waiting = new Map();
 const marks = new Set();
 const COPIED_MS = 2000;
 function fxAdd(key, sel, cls, dur){ if (!reduced()) fx.set(key, { sel, cls, dur, ts: performance.now() }); }
@@ -200,12 +240,13 @@ function fxApply(){
     els.forEach(el => { el.classList.add(f.cls); if (age > 16) el.style.animationDelay = -Math.round(age) + 'ms'; });
   });
 }
-const isCopied = id => { const t = copied.get(id); return !!t && Date.now() - t < COPIED_MS; };
-const copyLab = (id, html) => isCopied(id) ? `${icon('check', 20)}<span>Copied</span>` : html;
-const copyCls = id => isCopied(id) ? ' is-copied' : '';
-function markCopied(id){
-  const t = Date.now(); copied.set(id, t);
-  setTimeout(() => { if (copied.get(id) === t){ copied.delete(id); scheduleRender(); } }, COPIED_MS + 20);
+const isCopied = id => { const c = copied.get(id); return !!c && Date.now() - c.t < c.ms; };
+const copyLab = (id, html) => isCopied(id) ? `${icon('check', 20)}<span>${esc(copied.get(id).lab)}</span>`
+  : waiting.has(id) ? `<span>${esc(waiting.get(id))}</span>` : html;
+const copyCls = id => isCopied(id) ? ' is-copied' : waiting.has(id) ? ' is-waiting' : '';
+function markCopied(id, lab, ms){
+  const t = Date.now(), c = { t, lab: lab || 'Copied', ms: ms || COPIED_MS }; copied.set(id, c);
+  setTimeout(() => { if (copied.get(id) === c){ copied.delete(id); scheduleRender(); } }, c.ms + 20);
 }
 function announce(msg){ if (!liveEl) return; liveEl.textContent = ''; setTimeout(() => { liveEl.textContent = msg; }, 60); }
 /* A person's balance and every expense total, to tell what a live update from someone else changed. */
@@ -274,6 +315,7 @@ async function load(T){
   readHash(T);
   listen(T); paint(T);
   maybeClaim(T);
+  pushCheck(T);
 }
 function listen(T){
   if (T.closed || T.dead || !window.EventSource) return;
@@ -308,7 +350,7 @@ async function recheck(T){
 function gone(T){
   T.dead = true; T.status = 'gone'; T.queue = []; T.view = null;
   if (T.es) T.es.close(); clearTimeout(T.esTimer); clearTimeout(T.retryTimer);
-  forgetTrip(T.id); paint(T);
+  forgetTrip(T.id); pushForget(T.id); paint(T);
 }
 function closeTrip(){
   const T = cur; if (!T) return;
@@ -376,7 +418,7 @@ function readHash(T){
   v = { who: 'people', meals: 'expenses' }[v] || v;
   const vs = views(T);
   if (!vs.includes(v)) v = vs[0];
-  if (ui.view !== v || (sub || null) !== (ui.person || ui.mealId)){ ui.chip = false; ui.confirm = null; ui.mark = null; ui.edit = false; ui.adding = false; marks.clear(); }
+  if (ui.view !== v || (sub || null) !== (ui.person || ui.mealId)){ ui.chip = false; ui.confirm = null; ui.mark = null; ui.edit = false; ui.adding = false; marks.clear(); copied.clear(); }
   ui.view = v;
   ui.person = v === 'people' && sub && ID_OK.test(sub) ? sub : null;
   ui.mealId = v === 'expenses' && sub && ID_OK.test(sub) ? sub : null;
@@ -408,7 +450,7 @@ function route(){
     page = 'account'; render(); return;
   }
   if (page === 'account'){ clearAcctPw(); acctPushed = false; navTo('back', 0); }
-  if (!m){ closeTrip(); if (!nav && prevPage !== 'home') navTo('fade', 0); page = 'home'; ui = freshUi(); render(); return; }
+  if (!m){ closeTrip(); if (!nav && prevPage !== 'home') navTo('fade', 0); page = 'home'; ui = freshUi(); render(); checkStale(); return; }
   const id = m[1];
   const gotKey = takeHash(id);
   page = 'trip';
@@ -526,10 +568,16 @@ function owedCell(x, draw){
   if (x.paid > 0) return `<span class="st-left"><span>${peso(x.left)} left</span><small>of ${peso(x.share.total)}</small></span>`;
   return peso(x.share.total);
 }
-function expenseRow(s, m, amount, sub, subCls, idp){
-  return `<li><button class="xrow" id="${idp}-${esc(m.id)}" data-act="openMeal" data-id="${esc(m.id)}">${kicon(m)}
+function expenseRow(s, m, amount, sub, subCls, idp, swipe){
+  const btn = `<button class="xrow" id="${idp}-${esc(m.id)}" data-act="openMeal" data-id="${esc(m.id)}">${kicon(m)}
     <span class="xrow-t"><span class="xrow-n">${esc(m.name || 'Expense')}</span><span class="xrow-s ${subCls || ''}">${esc(sub)}</span></span>
-    <span class="xrow-a num">${amount}</span></button></li>`;
+    <span class="xrow-a num">${amount}</span></button>`;
+  if (!swipe) return `<li>${btn}</li>`;
+  // Owner only: swipe (or More) for Delete, then "Delete for good" or "Keep".
+  const key = 'm-' + m.id, id = esc(m.id);
+  const acts = swAsk.key === key ? [{ id: 'sa-mdel-yes-' + id, act: 'swMealDel', label: 'Delete for good', danger: true, data: { id: m.id } }, { id: 'sa-mkeep-' + id, act: 'swKeep', label: 'Keep' }]
+    : [{ id: 'sa-mdel-' + id, act: 'swAsk', label: 'Delete', danger: true }];
+  return `<li>${swipeRow(key, m.name || 'Expense', btn, acts)}</li>`;
 }
 
 /* ---------- install card ---------- */
@@ -575,7 +623,7 @@ function installCard(){
     body = (ios ? iosSteps : android ? andSteps : iosSteps + andSteps)
       + (ios || !android ? `<p class="muted">Keep this page open while you add it.</p>` : '');
   }
-  return `<section class="card pad install"><div class="row-between"><div class="install-h"><span class="appicon" aria-hidden="true"><span class="wm-p">p<span class="b1"></span><span class="b2"></span></span></span><h2>Put Alip on your home screen</h2></div>
+  return `<section class="card pad install" id="install-card" tabindex="-1"><div class="row-between"><div class="install-h"><span class="appicon" aria-hidden="true"><span class="wm-p">p<span class="b1"></span><span class="b2"></span></span></span><h2>Put Alip on your home screen</h2></div>
     <button class="icon-btn" id="install-close" data-act="installClose" aria-label="Close">${icon('close')}</button></div>${body}</section>`;
 }
 /* iPhone keeps home-screen apps in their own storage: while the steps show, the address carries the owner key
@@ -592,10 +640,347 @@ function installHash(){
   else if (!want && /^#(k|me)=/.test(h)) history.replaceState(null, '', location.pathname + hashFor());
 }
 
+/* ---------- notifications ----------
+   One card, for the owner in trip settings and for a friend on My tab. This phone's choice is kept per trip in
+   localStorage (`alip-push-<tripId>` = 'owner' or the friend's person id); the server keeps the subscription.
+   Permission is only ever asked for inside the tap on "Turn on notifications", never on load. */
+const SECURE_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
+const secureHere = () => location.protocol === 'https:' || SECURE_HOSTS.includes(location.hostname);
+const pushCapable = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+/* iPhone and iPad only offer notifications to Alip once it runs from the home screen. */
+const iosInBrowser = () => navigator.standalone === false || (isIOS() && !standalone());
+const notifPerm = () => { try { return window.Notification ? Notification.permission : 'default'; } catch (e) { return 'default'; } };
+function pushStored(id){ try { return localStorage.getItem('alip-push-' + id) || ''; } catch (e) { return ''; } }
+function pushSave(id, role){ try { if (role) localStorage.setItem('alip-push-' + id, role); else localStorage.removeItem('alip-push-' + id); } catch (e) {} }
+function pushOthers(id){
+  try { for (let i = 0; i < localStorage.length; i++){ const k = localStorage.key(i); if (k && k.startsWith('alip-push-') && k !== 'alip-push-' + id) return true; } } catch (e) {}
+  return false;
+}
+/* What the card shows for this trip: busy ('on' | 'off' | ''), and a plain error line. Reset when the trip changes. */
+let pushUi = { id: '', busy: '', err: '' };
+function pushUiOf(T){ if (pushUi.id !== T.id) pushUi = { id: T.id, busy: '', err: '' }; return pushUi; }
+const pushRole = (T, me) => T.owner ? 'owner' : me ? me.id : '';
+function pushState(T, me){
+  if (!secureHere()) return 'insecure';
+  if (iosInBrowser()) return 'ios';
+  if (!pushCapable()) return 'unsupported';
+  const perm = notifPerm();
+  if (perm === 'denied') return 'blocked';
+  const role = pushRole(T, me);
+  return role && perm === 'granted' && pushStored(T.id) === role ? 'on' : 'off';
+}
+function blockedHow(){
+  if (isIOS()) return 'To change it, open Settings, then Notifications, then Alip.';
+  if (isAndroid()) return standalone() ? 'To change it, press and hold the Alip icon, tap App info, then Notifications.'
+    : 'To change it, tap the icon at the left of the address bar, then Permissions, then Notifications.';
+  return 'To change it, click the icon at the left of the address bar and allow notifications.';
+}
+function notifCard(T, s, me){
+  const pu = pushUiOf(T), st = pushState(T, me);
+  let body;
+  if (st === 'insecure') body = `<p class="muted" id="notif-msg">Notifications need the secure address.</p>`;
+  else if (st === 'ios') body = `<p class="muted" id="notif-msg">On iPhone, add Alip to your home screen first, then turn notifications on from there.</p>
+    <button class="btn" id="notif-how" data-act="notifHow">Show me how</button>`;
+  else if (st === 'unsupported') body = `<p class="muted" id="notif-msg">This browser cannot show notifications from Alip. Your tab still updates here as things change.</p>`;
+  else if (st === 'blocked') body = `<p class="strong" id="notif-msg">Notifications are blocked for Alip in this phone's settings.</p><p class="muted small">${blockedHow()}</p>`;
+  else if (st === 'on') body = `<div class="notif-on"><p class="notif-ok" id="notif-msg">${icon('check', 20)}On for this phone</p>
+    <button class="btn sm" id="notif-off" data-act="pushOff"${pu.busy ? ' disabled' : ''}>${pu.busy === 'off' ? 'Turning off' : 'Turn off'}</button></div>`;
+  else {
+    const what = T.owner ? 'When a friend says they have paid or fills in what they had.'
+      : `When ${esc(payerName(s))} adds an expense, confirms your payment or sends a reminder.`;
+    body = `<p class="muted" id="notif-msg">${what}</p>
+      <button class="btn main" id="notif-on" data-act="pushOn"${pu.busy ? ' disabled' : ''}>${pu.busy === 'on' ? 'Turning on notifications' : 'Turn on notifications'}</button>`;
+  }
+  const err = pu.err && (st === 'on' || st === 'off') ? `<p class="bad small" id="notif-err" role="alert">${esc(pu.err)}</p>` : '';
+  return `<section class="card pad notif" id="notif-card"><div class="notif-h"><span class="notif-ic" aria-hidden="true">${icon('bell', 22)}</span><h2>Notifications</h2></div>${body}${err}</section>`;
+}
+/* The service worker's registration, or null if it is not running within `ms` (it registers after the page loads,
+   only on the secure address). */
+function swReady(ms){
+  if (!('serviceWorker' in navigator)) return Promise.resolve(null);
+  let timer = 0;
+  return Promise.race([
+    Promise.resolve(navigator.serviceWorker.ready).catch(() => null),
+    new Promise(r => { timer = setTimeout(() => r(null), ms); }),
+  ]).then(reg => { clearTimeout(timer); return reg && reg.pushManager ? reg : null; });
+}
+async function currentSub(ms){
+  const reg = await swReady(ms || 6000);
+  if (!reg) return { reg: null, sub: null };
+  let sub = null; try { sub = await reg.pushManager.getSubscription(); } catch (e) {}
+  return { reg, sub };
+}
+/* The server's public key arrives as base64url text; subscribe() wants its bytes. */
+function b64urlBytes(t){
+  const b = String(t).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b + '='.repeat((4 - b.length % 4) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+let vapidKey = null;
+async function pushKey(){
+  if (vapidKey) return { bytes: vapidKey };
+  let res = null, d = null;
+  try { res = await fetch('/api/push/key', { cache: 'no-store' }); d = await res.json().catch(() => null); } catch (e) { res = null; }
+  if (!res) return { msg: NET_ERR };
+  let bytes = null;
+  try { if (res.ok && d && typeof d.key === 'string' && /^[A-Za-z0-9_-]{40,200}$/.test(d.key)) bytes = b64urlBytes(d.key); } catch (e) { bytes = null; }
+  if (!bytes || bytes.length !== 65) return { msg: 'Alip cannot send notifications right now. Try again later.' };
+  vapidKey = bytes;
+  return { bytes };
+}
+function sameKey(sub, bytes){
+  let k = null; try { k = sub.options && sub.options.applicationServerKey; } catch (e) {}
+  if (!k) return true;   // the browser does not say: keep the subscription
+  const a = new Uint8Array(k);
+  return a.length === bytes.length && a.every((v, i) => v === bytes[i]);
+}
+/* Older Safari answers through a callback instead of a promise. */
+function askPermission(){
+  return new Promise(resolve => {
+    let done = false; const fin = v => { if (!done){ done = true; resolve(v || notifPerm()); } };
+    try { const p = Notification.requestPermission(fin); if (p && typeof p.then === 'function') p.then(fin, () => fin(notifPerm())); }
+    catch (e) { fin(notifPerm()); }
+  });
+}
+function subBody(sub, role){
+  const j = (sub && typeof sub.toJSON === 'function' ? sub.toJSON() : null) || {}, keys = j.keys || {};
+  const b = { subscription: { endpoint: sub.endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } } };
+  if (role && role !== 'owner') b.pid = role;
+  return b;
+}
+async function pushOn(){
+  const T = cur; if (!T || T.status !== 'ok' || !pushCapable()) return;
+  const pu = pushUiOf(T); if (pu.busy) return;
+  const s = S(), me = T.owner ? null : friendMe(s), role = pushRole(T, me);
+  if (!role) return;
+  // The permission prompt comes first, straight from the tap, before anything waits on the network.
+  const asking = notifPerm() === 'granted' ? null : askPermission();
+  pu.busy = 'on'; pu.err = ''; render();
+  const fail = msg => { pu.busy = ''; pu.err = msg; paint(T); };
+  const perm = asking ? await asking : 'granted';
+  if (perm === 'denied'){ pu.busy = ''; return paint(T); }   // the card now says they are blocked
+  if (perm !== 'granted') return fail('Notifications were not allowed. Tap the button again and choose Allow.');
+  const key = await pushKey();
+  if (!key.bytes) return fail(key.msg);
+  const reg = await swReady(8000);
+  if (!reg) return fail('Alip is not ready for notifications on this page yet. Reload the page, then try again.');
+  let sub = null;
+  try {
+    sub = await reg.pushManager.getSubscription();
+    if (sub && !sameKey(sub, key.bytes)){ await sub.unsubscribe().catch(() => {}); sub = null; }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key.bytes });
+  } catch (e) { sub = null; }
+  if (!sub || !sub.endpoint){
+    if (notifPerm() === 'denied'){ pu.busy = ''; return paint(T); }
+    return fail('This phone could not sign up for notifications. Try again in a moment.');
+  }
+  const { res, d } = await sendJson('POST', api(T) + '/push', subBody(sub, role), hdr(T), 15000);
+  if (!res) return fail(NET_ERR);
+  if (!res.ok) return fail(d.error || 'Notifications could not be turned on. Try again.');
+  pushSave(T.id, role); pu.busy = ''; pu.err = '';
+  buzz(15); announce('Notifications are on for this phone.');
+  paint(T);
+}
+async function pushOff(){
+  const T = cur; if (!T || T.status !== 'ok') return;
+  const pu = pushUiOf(T); if (pu.busy) return;
+  pu.busy = 'off'; pu.err = ''; render();
+  const fail = msg => { pu.busy = ''; pu.err = msg; paint(T); };
+  const { reg, sub } = await currentSub(6000);
+  if (!reg) return fail('Alip is not ready for notifications on this page yet. Reload the page, then try again.');
+  if (sub){
+    const { res, d } = await sendJson('DELETE', api(T) + '/push', { endpoint: sub.endpoint }, hdr(T), 15000);
+    if (!res) return fail(NET_ERR);
+    if (!res.ok && res.status !== 404) return fail(d.error || 'Notifications could not be turned off. Try again.');
+    // The browser's subscription stays while another trip on this phone still uses it.
+    if (!pushOthers(T.id)) sub.unsubscribe().catch(() => {});
+  }
+  pushSave(T.id, ''); pu.busy = '';
+  buzz(8); announce('Notifications are off for this phone.');
+  paint(T);
+}
+/* On opening a trip: a saved "on" only stands while permission is still granted and the browser still has a
+   subscription. Otherwise the card shows off. */
+async function pushCheck(T){
+  if (!pushStored(T.id) || !secureHere() || !pushCapable()) return;
+  if (notifPerm() !== 'granted'){ pushSave(T.id, ''); return paint(T); }
+  const { reg, sub } = await currentSub(10000);
+  if (reg && !sub){ pushSave(T.id, ''); paint(T); }
+}
+/* A friend who picks another name takes this phone's notifications with them. */
+async function pushMove(T, pid, name){
+  const was = pushStored(T.id);
+  if (!was || was === 'owner' || was === pid || !pushCapable()) return;
+  const pu = pushUiOf(T);
+  if (notifPerm() !== 'granted'){ pushSave(T.id, ''); return paint(T); }
+  pu.busy = 'on'; paint(T);
+  const { sub } = await currentSub(8000);
+  if (!sub){ pu.busy = ''; pushSave(T.id, ''); return paint(T); }
+  const { res } = await sendJson('POST', api(T) + '/push', subBody(sub, pid), hdr(T), 15000);
+  pu.busy = '';
+  if (res && res.ok) pushSave(T.id, pid);
+  else {
+    // Do not leave this phone getting the other person's notes.
+    sendJson('DELETE', api(T) + '/push', { endpoint: sub.endpoint }, hdr(T), 15000);
+    pushSave(T.id, '');
+    pu.err = `Notifications could not move over to ${name}. Turn them on again.`;
+  }
+  paint(T);
+}
+/* The trip is gone or deleted: forget this phone's choice, and drop the browser subscription if nothing else uses it. */
+function pushForget(id){
+  if (!pushStored(id)) return;
+  pushSave(id, '');
+  if (pushOthers(id) || !pushCapable()) return;
+  currentSub(3000).then(({ sub }) => { if (sub && !pushOthers(id)) sub.unsubscribe().catch(() => {}); });
+}
+/* The owner's Remind: ask the server to send it to the phones that have notifications on. Null when that did not work
+   (an older server, a limit, no connection), and the caller carries on as if it was never tried. */
+async function remindPush(T, pid){
+  if (!T || !T.owner || T.status !== 'ok') return null;
+  const { res, d } = await sendJson('POST', api(T) + '/remind', pid ? { pid } : {}, hdr(T), 4000);
+  if (!res || !res.ok || !d || !Array.isArray(d.sent)) return null;
+  return { sent: d.sent.filter(x => typeof x === 'string'), missing: Array.isArray(d.missing) ? d.missing : [] };
+}
+
+/* ---------- swipe rows ----------
+   A list row that slides left to show its actions behind its right edge, with a More button on the row that opens
+   the same actions without a gesture. One row is open at a time (`swOpen`, its key); `swAsk` holds a row whose
+   actions are asking "for good?" (kind 'confirm') or offer a way out after a refusal (kind 'forbidden').
+   The row gives up room on its right for the actions (its width is set from JS after each render, so its name stays
+   in view at the left), and a change is animated from where the row was drawn before, so a re-render never makes a
+   row jump. */
+let swOpen = '', swAsk = { key: '', kind: '' }, swOpenY = 0, swDrag = null, swEatClick = false;
+function swipeRow(key, name, inner, acts){
+  const open = swOpen === key, k = esc(key);
+  const btns = acts.map(a => `<button class="sa${a.danger ? ' danger' : ''}" id="${a.id}" data-act="${a.act}" data-key="${k}"${Object.entries(a.data || {}).map(([n, v]) => ` data-${n}="${esc(v)}"`).join('')}>${esc(a.label)}</button>`).join('');
+  return `<div class="swipe${open ? ' open' : ''}${open && swAsk.key === key ? ' asking' : ''}" data-swipe="${k}"><div class="sw-row">${inner}<button class="icon-btn more" id="more-${k}" data-act="swMore" data-key="${k}" aria-label="More for ${esc(name)}" aria-expanded="${open}" aria-controls="sa-${k}">${icon('other', 22)}</button></div>
+    <div class="sw-acts" id="sa-${k}" role="group" aria-label="Actions for ${esc(name)}"${open ? '' : ' inert aria-hidden="true"'}>${btns}</div></div>`;
+}
+/* How far a row has given way, in px (0 = closed). */
+const swPull = row => +row.dataset.pull || 0;
+function swSet(row, px){ row.dataset.pull = String(Math.round(px)); row.style.width = `calc(100% - ${Math.round(px)}px)`; }
+function swipePositions(){
+  const m = new Map();
+  app.querySelectorAll('.swipe').forEach(el => { const r = el.querySelector('.sw-row'); if (r) m.set(el.dataset.swipe, swPull(r)); });
+  return m;
+}
+function swipeSync(prev){
+  app.querySelectorAll('.swipe').forEach(el => {
+    const row = el.querySelector('.sw-row'), acts = el.querySelector('.sw-acts'); if (!row || !acts) return;
+    const target = el.classList.contains('open') ? acts.offsetWidth : 0;
+    const from = prev && prev.has(el.dataset.swipe) ? prev.get(el.dataset.swipe) : target;
+    if (from !== target && !reduced()){ swSet(row, from); row.getBoundingClientRect(); row.classList.add('snap'); }
+    if (target || from !== target) swSet(row, target);
+  });
+}
+function setSwipe(key, soft){
+  if (swOpen === key && !swAsk.key) return;
+  swOpen = key || ''; swAsk = { key: '', kind: '' }; swOpenY = window.scrollY;
+  if (soft) scheduleRender(); else render();
+}
+/* Pointer gestures on a row: only a mostly sideways drag moves it; anything else is left to the page (scrolling). */
+app.addEventListener('pointerdown', e => {
+  if (e.button > 0 || swDrag) return;
+  const row = e.target.closest('.sw-row'); if (!row) return;
+  const el = row.parentElement, acts = el.querySelector('.sw-acts'); if (!acts) return;
+  swDrag = { el, row, key: el.dataset.swipe, id: e.pointerId, x0: e.clientX, y0: e.clientY, base: swPull(row), x: swPull(row), w: acts.offsetWidth, mode: '', hist: [] };
+});
+app.addEventListener('pointermove', e => {
+  const d = swDrag; if (!d || e.pointerId !== d.id) return;
+  const dx = e.clientX - d.x0, dy = e.clientY - d.y0;
+  if (!d.mode){
+    if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+    if (Math.abs(dx) < Math.abs(dy) * 1.2 || !app.contains(d.row)){ swDrag = null; return; }
+    d.mode = 'h';
+    try { d.row.setPointerCapture(e.pointerId); } catch (err) {}
+    d.row.classList.remove('snap'); d.el.classList.add('dragging');
+  }
+  e.preventDefault();
+  let x = Math.max(0, d.base - dx);
+  if (x > d.w) x = d.w + (x - d.w) / 4;                  // a little give past the actions
+  d.x = x; d.hist.push([e.timeStamp, x]); if (d.hist.length > 6) d.hist.shift();
+  swSet(d.row, x);
+});
+function swipeEnd(e){
+  const d = swDrag; if (!d || e.pointerId !== d.id) return;
+  swDrag = null;
+  if (d.mode !== 'h') return;
+  d.el.classList.remove('dragging');
+  // The click that the browser sends at the end of a drag is not a tap.
+  swEatClick = true; setTimeout(() => { swEatClick = false; }, 0);
+  if (e.type === 'pointercancel'){ swOpen = swOpen === d.key ? d.key : swOpen; render(); return; }
+  // Past about 40 percent of the actions it opens; a quick flick decides on its own.
+  const old = d.hist.find(h => e.timeStamp - h[0] < 120) || d.hist[0];
+  const v = old && e.timeStamp > old[0] ? (d.x - old[1]) / (e.timeStamp - old[0]) : 0;   // px per ms, opening is positive
+  let open = d.x > d.w * 0.4;
+  if (v > 0.35) open = true; else if (v < -0.35) open = false;
+  const was = swOpen;
+  swOpen = open ? d.key : (was === d.key ? '' : was);
+  if (open && was !== d.key) swAsk = { key: '', kind: '' };
+  if (!open && was === d.key) swAsk = { key: '', kind: '' };
+  swOpenY = window.scrollY;
+  if (open) buzz(8);
+  render();
+}
+app.addEventListener('pointerup', swipeEnd);
+app.addEventListener('pointercancel', swipeEnd);
+app.addEventListener('dragstart', e => { if (e.target.closest && e.target.closest('.sw-row')) e.preventDefault(); });
+/* Taps while a row is open: on that row (not its actions or More) they close it; on another row they close it
+   instead of opening that row; anywhere else they close it and carry on. Returns true when the tap is used up. */
+function swipeTap(e){
+  if (swEatClick){ swEatClick = false; e.preventDefault(); return true; }
+  if (!swOpen || e.target.closest('.more')) return false;   // More opens or closes its own row (closing any other)
+  const sw = e.target.closest('.swipe');
+  if (sw && sw.dataset.swipe === swOpen){
+    if (e.target.closest('.sw-acts')) return false;
+    e.preventDefault(); setSwipe(''); return true;
+  }
+  if (e.target.closest('.sw-row')){ e.preventDefault(); setSwipe(''); return true; }
+  swOpen = ''; swAsk = { key: '', kind: '' };
+  if (!e.target.closest('[data-act],a[data-link]')) render();
+  return false;
+}
+function swClose(){ swOpen = ''; swAsk = { key: '', kind: '' }; }
+/* The trip is gone from this phone: the list, the account's list in memory, the friend's name, notifications. */
+function dropTrip(id){
+  forgetTrip(id); acctTrips = acctTrips.filter(t => t.id !== id); setMe(id, ''); staleIds.delete(id); swClose();
+}
+async function deleteTripFromList(id){
+  const t = tripList().find(x => x.id === id); if (!t) return;
+  const name = t.name || 'Trip', key = storedKey(id);
+  let res = null;
+  try { res = await fetch('/api/trips/' + encodeURIComponent(id), { method: 'DELETE', credentials: 'same-origin', headers: key ? { 'x-alip-key': key } : {} }); } catch (e) { res = null; }
+  if (!res){ toast(NET_ERR); return render(); }
+  if (res.status === 204 || res.status === 404){
+    pushForget(id); dropTrip(id); buzz(15);
+    toast(res.status === 204 ? `Deleted ${name}.` : `${name} was already deleted.`);
+    if (account) loadMe();
+    return render();
+  }
+  if (res.status === 403){ swAsk = { key: 't-' + id, kind: 'forbidden' }; toast('Only the person who started this trip can delete it.'); render(); return focusId('sa-rm-' + id); }
+  const d = await res.json().catch(() => ({})) || {};
+  toast(d.error || 'The trip could not be deleted.'); render();
+}
+/* Off this phone's list only; nothing changes on the server, except that this phone stops getting its notifications. */
+function removeTripLocal(id){
+  const t = tripList().find(x => x.id === id), name = t && t.name || 'the trip';
+  if (pushStored(id)){
+    currentSub(3000).then(({ sub }) => {
+      if (sub) sendJson('DELETE', '/api/trips/' + encodeURIComponent(id) + '/push', { endpoint: sub.endpoint }, {}, 8000);
+      pushForget(id);
+    });
+  }
+  dropTrip(id); buzz(8);
+  toast(`Removed ${name} from this phone.`);
+}
+
 /* ---------- home ---------- */
 function viewHome(){
   const list = tripList();
-  const trips = list.length ? `<section class="sect"><h2 class="sect-h">Your trips</h2><ul class="card list" id="your-trips">${list.map(t => tripRow(t, 'trip')).join('')}</ul></section>` : '';
+  const trips = list.length ? `<section class="sect"><h2 class="sect-h">Your trips</h2><ul class="card list" id="your-trips">${list.map(homeTripRow).join('')}</ul></section>` : '';
   const chips = newFriends.map((n, i) => `<li class="fchip"><span>${esc(n)}</span><button class="fchip-x" id="nf-x-${i}" data-act="dropFriend" data-i="${i}" aria-label="Remove ${esc(n)}">${icon('close', 16)}</button></li>`).join('');
   const acctRow = account ? `<section class="acct-row" id="acct-row"><span class="acct-who"><span class="muted">Signed in as</span> <strong id="acct-email-shown">${esc(account.email)}</strong></span>
     <button class="link" id="sign-out" data-act="signOut">Sign out</button></section>` : '';
@@ -715,13 +1100,13 @@ function viewPerson(s, p){
       <ul class="lines">${shareLines(x.share)}</ul>${markRow(x)}</li>`).join('')}</ul>
       <div class="total-row"><span>Total</span><span class="num">${peso(t.total)}</span></div></section>`
     : `<section class="card pad"><p class="muted">Nothing on ${pn}'s tab yet.</p></section>`;
+  // Each payment: swipe (or More) for Remove, then "Remove for good" or "Keep".
   const pays = t.payments.length ? `<section class="card pad"><h2>Paid back</h2><ul class="paylist">${t.payments.map(pay => {
-      const ask = ui.confirm === 'pay:' + pay.id;
-      const pm = pay.meal && s.meals.find(m => m.id === pay.meal);
+      const pm = pay.meal && s.meals.find(m => m.id === pay.meal), key = 'p-' + pay.id, id = esc(pay.id);
       const when = [day(pay.at), pay.note ? 'cash' : '', pm ? 'for ' + (pm.name || 'Expense') : ''].filter(Boolean).join(', ');
-      return `<li><span class="pl-t"><span>${esc(payLabel(pay))}</span><small>${esc(when)}</small></span><span class="num paid">${peso(pay.amount)}</span>
-      ${ask ? `<span class="pl-ask"><button class="btn danger sm" id="unpay-yes-${esc(pay.id)}" data-act="delPay" data-id="${esc(pay.id)}">Remove</button><button class="btn sm" id="unpay-no-${esc(pay.id)}" data-act="cancelConfirm">Keep</button></span>`
-        : `<button class="icon-btn" id="unpay-${esc(pay.id)}" data-act="askConfirm" data-what="pay:${esc(pay.id)}" aria-label="Remove the ${esc(peso(pay.amount))} payment">${icon('trash', 20)}</button>`}</li>`;
+      const acts = swAsk.key === key ? [{ id: 'unpay-yes-' + id, act: 'delPay', label: 'Remove for good', danger: true, data: { id: pay.id } }, { id: 'unpay-no-' + id, act: 'swKeep', label: 'Keep' }]
+        : [{ id: 'unpay-' + id, act: 'swAsk', label: 'Remove', danger: true }];
+      return `<li>${swipeRow(key, 'the ' + peso(pay.amount) + ' payment', `<span class="pl-t"><span>${esc(payLabel(pay))}</span><small>${esc(when)}</small></span><span class="num paid">${peso(pay.amount)}</span>`, acts)}</li>`;
     }).join('')}</ul></section>` : '';
   return { cls: '', html: `${subTop('Back', p.name, payer ? 'Pays the bills' : (t.meals.length ? plural(t.meals.length, 'expense', 'expenses') : 'No expenses yet'), '', av(s, p))}
     <main class="stack">${copyBox()}${claim}${hero}${record}${lines}${pays}</main>`, tabs: true };
@@ -731,7 +1116,7 @@ function viewPerson(s, p){
 function viewExpenses(s){
   const meals = sortedMeals(s);
   const total = s.meals.reduce((a, m) => a + A.mealShares(m, s.people).total, 0);
-  const rows = meals.map(m => { const sh = A.mealShares(m, s.people), st = mealStatus(s, m, sh); return expenseRow(s, m, peso(sh.total), st.text, st.warn ? 'owes' : '', 'meal'); }).join('');
+  const rows = meals.map(m => { const sh = A.mealShares(m, s.people), st = mealStatus(s, m, sh); return expenseRow(s, m, peso(sh.total), st.text, st.warn ? 'owes' : '', 'meal', true); }).join('');
   return { cls: '', html: `${topOwner(s)}<main class="stack">
     <section class="intro"><h1 class="h1">Expenses</h1><p class="muted lead">${meals.length ? `${plural(meals.length, 'expense', 'expenses')}, ${peso(total)} in all` : 'Everything you paid for on this trip.'}</p></section>
     ${meals.length ? `<ul class="card list">${rows}</ul>` : `<div class="empty card pad"><p>No expenses yet.</p><p class="muted">Tap the plus button whenever you pay for the group.</p><button class="btn main" id="first-expense" data-act="openAdd">Add an expense</button></div>`}
@@ -920,6 +1305,7 @@ function viewTrip(s){
     <label class="f" for="gc-num">GCash number<input type="text" inputmode="tel" id="gc-num" data-ch="gcashNumber" maxlength="80" value="${esc(g.number || '')}" autocomplete="tel" enterkeyhint="done"></label></div>
     ${qr}${qrState.msg ? `<p class="small ${qrState.bad ? 'bad' : (qrState.busy ? 'muted' : 'ok')}" id="qr-status" role="status">${esc(qrState.msg)}</p>` : ''}
     <label class="btn file-btn" for="gc-qr">${qrState.busy ? 'Reading the picture' : qr ? 'Replace the GCash QR code' : 'Add your GCash QR code'}<input type="file" class="sr" id="gc-qr" accept="image/*" data-ch="qrFile"></label></section>
+  ${notifCard(T, s, null)}
   ${themeCard()}
   ${installCard()}
   <section class="card pad"><h2>Other trips</h2>
@@ -1131,7 +1517,7 @@ function viewMine(s, me){
     return `<li class="payline"><span>${esc(payLabel(p))}${when ? `<small>${esc(when)}</small>` : ''}</span><span class="num paid">${peso(-p.amount)}</span></li>`; }).join('');
   const list = t.meals.length ? `<section class="card list-card">${pickHead}<ul class="list">${rows}</ul>${pays ? `<ul class="paylines">${pays}</ul>` : ''}
     <div class="total-row"><span>${t.paid ? 'Still to pay' : 'Total'}</span><span class="num">${peso(t.paid ? Math.max(0, t.balance) : t.total)}</span></div></section>` : '';
-  return { cls: '', html: `${topFriend(s, me)}<main class="stack">${copyBox()}${hero}${needs}${pay}${list}${themeCard()}${installCard()}</main>`, tabs: true };
+  return { cls: '', html: `${topFriend(s, me)}<main class="stack">${copyBox()}${hero}${needs}${pay}${list}${notifCard(cur, s, me)}${themeCard()}${installCard()}</main>`, tabs: true };
 }
 function viewFriendExpenses(s, me){
   const meals = sortedMeals(s), pn = esc(payerName(s));
@@ -1236,7 +1622,7 @@ function scheduleRender(){ if (pointerDown || typing()) needsRender = true; else
    view transition, never an ordinary re-render (typing, tallying, live updates). `y` is where the new screen scrolls to,
    set inside the transition so the old screen is captured where it was. */
 let nav = null, booted = false, vtToken = 0, restoring = false;
-function navTo(kind, y){ if (booted) nav = { kind: kind || '', y: y || 0 }; }
+function navTo(kind, y){ if (booted){ nav = { kind: kind || '', y: y || 0 }; swClose(); } }
 const canVT = () => typeof document.startViewTransition === 'function' && !reduced() && document.visibilityState === 'visible';
 /* A header scrolled out of view does not keep its own layer, or it would slide in from above. */
 function vtTop(){ app.querySelectorAll('.top').forEach(t => t.classList.toggle('vt-off', t.getBoundingClientRect().bottom <= 0)); }
@@ -1264,6 +1650,7 @@ function draw(n){
   app.querySelectorAll('[data-keep-check]').forEach(el => { if (el.id) keep[el.id] = { c: el.checked }; });
   const y = window.scrollY;
   installIosShown = false;
+  const swPrev = swipePositions();
   const out = screen();
   app.innerHTML = out.html;
   document.body.className = [out.cls || '', out.tabs ? 'has-tabs' : '', out.bar ? 'has-bar' : ''].join(' ').trim();
@@ -1278,6 +1665,7 @@ function draw(n){
   // Password fields are rebuilt from memory, never from a snapshot of the page.
   for (const id in PW_FIELDS){ const el = document.getElementById(id); if (el) el.value = pw[PW_FIELDS[id]]; }
   app.querySelectorAll('[data-w]').forEach(el => { el.style.width = el.dataset.w + '%'; });
+  swipeSync(swPrev);
   if (fid){ const el = document.getElementById(fid); if (el){ restoring = true; el.focus({ preventScroll: true }); restoring = false; if (sel) try { el.setSelectionRange(sel[0], sel[1]); } catch (e) {} } }
   if (n) window.scrollTo(0, n.y);
   else if (window.scrollY !== y) window.scrollTo(0, y);
@@ -1306,7 +1694,13 @@ function measureBars(){
 /* A hairline under the sticky sub-screen header once the page has scrolled under it. */
 function syncScrolled(){ const h = app.querySelector('.subtop'); if (h) h.classList.toggle('scrolled', window.scrollY > 2); }
 let scrollTick = false;
-addEventListener('scroll', () => { if (scrollTick) return; scrollTick = true; requestAnimationFrame(() => { scrollTick = false; syncScrolled(); }); }, { passive: true });
+/* Scrolling the page by hand (a finger or a wheel, not focus moving to a button) closes an open swipe row. */
+let handScroll = 0;
+addEventListener('wheel', () => { handScroll = Date.now(); }, { passive: true });
+addEventListener('touchmove', () => { handScroll = Date.now(); }, { passive: true });
+addEventListener('scroll', () => {
+  if (swOpen && !swDrag && Date.now() - handScroll < 300 && Math.abs(window.scrollY - swOpenY) > 24){ swClose(); scheduleRender(); }
+  if (scrollTick) return; scrollTick = true; requestAnimationFrame(() => { scrollTick = false; syncScrolled(); }); }, { passive: true });
 addEventListener('resize', () => { barH = -1; measureBars(); }, { passive: true });
 /* The toast lives outside the app, so showing or hiding it never re-renders the screen. Its text is cleared only
    after it has faded out. */
@@ -1319,7 +1713,10 @@ function val(id){ const el = document.getElementById(id); return el ? el.value.t
 function clear(id){ const el = document.getElementById(id); if (el) el.value = ''; }
 
 /* ---------- text for reminders and the group chat ---------- */
-const friendLink = () => location.origin + '/t/' + cur.id;
+/* Links for other people and other devices use the site's public address, whatever address this page is open on
+   (an old one, say). Until /api/me has answered, this page's own address. Never used for requests or routing. */
+const siteOrigin = () => (typeof site === 'string' && /^https?:\/\//.test(site) ? site : location.origin);
+const friendLink = () => siteOrigin() + '/t/' + cur.id;
 function payTo(s){ const g = s.gcash || {}; return g.number ? `Send by GCash to ${g.name ? g.name + ', ' : ''}${g.number}` : ''; }
 /* Only what is still unpaid, each with what is left on it: "Dine: ₱150 left of ₱350", "Fare: ₱300". */
 function unpaidLines(t){
@@ -1461,7 +1858,7 @@ const acts = {
     let res = null; try { res = await fetch(api(T), { method: 'DELETE', headers: hdr(T) }); } catch (e) { res = null; }
     if (!res){ toast(NET_ERR); render(); return 'async'; }
     if (res.status === 204 || res.status === 404){
-      T.dead = true; T.queue = []; clearTimeout(T.retryTimer); forgetTrip(T.id); setMe(T.id, '');
+      T.dead = true; T.queue = []; clearTimeout(T.retryTimer); forgetTrip(T.id); setMe(T.id, ''); pushForget(T.id);
       go('/'); toast(`Deleted ${name}.`); return 'async';
     }
     const d = await res.json().catch(() => ({})) || {};
@@ -1537,7 +1934,25 @@ const acts = {
     const p = s.people.find(x => x.id === d.pid);
     if (dispatch({ type: 'payAdd', id: uid(), pid: d.pid, amount, method: d.method === 'cash' ? 'cash' : 'gcash', at: new Date().toISOString() })){ clear('pay-' + d.pid); buzz(15); squareMark(d.pid); toast(`Recorded ${peso(amount)} from ${p ? p.name : 'them'}.`); }
   },
-  delPay(d){ if (dispatch({ type: 'payDel', id: d.id })){ ui.confirm = null; toast('Removed the payment.'); } },
+  delPay(d){ if (dispatch({ type: 'payDel', id: d.id })){ ui.confirm = null; swClose(); toast('Removed the payment.'); } },
+  swMore(d){
+    const open = swOpen !== d.key;
+    swOpen = open ? d.key : ''; swAsk = { key: '', kind: '' }; swOpenY = window.scrollY;
+    render(); focusId('more-' + d.key);
+    return 'async';
+  },
+  swAsk(d){
+    swAsk = { key: d.key, kind: 'confirm' }; buzz(8); render();
+    const first = document.querySelector(`.swipe[data-swipe="${CSS.escape(d.key)}"] .sa`); if (first) first.focus({ preventScroll: true });
+    return 'async';
+  },
+  swKeep(d){ swClose(); render(); focusId('more-' + d.key); return 'async'; },
+  swTripDel(d){ deleteTripFromList(d.id); return 'async'; },
+  swTripRemove(d){ removeTripLocal(d.id); },
+  swMealDel(d){
+    const m = S().meals.find(x => x.id === d.id); if (!m) return;
+    if (dispatch({ type: 'mealDel', meal: m.id })){ swClose(); buzz(15); toast(`Deleted ${m.name || 'the expense'}.`); }
+  },
   claimConfirm(d){ const s = S(), c = s.claims.find(x => x.id === d.id), p = c && s.people.find(x => x.id === c.pid); if (dispatch({ type: 'claimConfirm', id: d.id }) && c){ buzz(15); squareMark(c.pid); toast(`Recorded ${peso(c.amount)} from ${p ? p.name : 'them'}.`); } },
   claimDismiss(d){ if (dispatch({ type: 'claimDismiss', id: d.id })) toast('Took the note away.'); },
   claim(d){
@@ -1570,19 +1985,56 @@ const acts = {
   claimCancel(d){ dispatch({ type: 'claimCancel', id: d.id }); },
   qrDel(){ qrState = { msg: '', bad: false, busy: false }; dispatch({ type: 'gcash', qr: '' }); },
   qrBig(){ ui.qrBig = !ui.qrBig; },
-  remindAll(d, el){ share(remindAllText(S()), 'Copied the reminder.', el.id); return 'async'; },
-  remindOne(d, el){ const p = S().people.find(x => x.id === d.pid); if (p) share(remindOneText(S(), p), `Copied the reminder for ${p.name}.`, el.id); return 'async'; },
+  /* Remind everyone: the server sends it to every phone with notifications on while the text goes to the group chat
+     as before (straight from the tap, so the share sheet is still allowed to open). */
+  remindAll(d, el){
+    const T = cur, sending = remindPush(T, null);
+    share(remindAllText(S()), 'Copied the reminder.', el.id);
+    sending.then(r => { if (r && r.sent.length && T === cur) toast(`Also sent to ${plural(r.sent.length, 'phone', 'phones')}.`); });
+    return 'async';
+  },
+  /* Remind one person: to their phone when they have notifications on, else the text to share or copy as before. */
+  async remindOne(d, el){
+    const T = cur, id = el.id, p = S().people.find(x => x.id === d.pid);
+    // While the button says "Sent to their phone", another tap does not send it again.
+    if (!p || waiting.has(id) || (isCopied(id) && copied.get(id).lab !== 'Copied')) return 'async';
+    waiting.set(id, '');
+    const slow = setTimeout(() => { if (waiting.has(id)){ waiting.set(id, 'Sending'); paint(T); } }, 350);
+    const r = await remindPush(T, p.id);
+    clearTimeout(slow); waiting.delete(id);
+    if (T !== cur) return 'async';
+    if (r && r.sent.includes(p.id)){
+      buzz(15); markCopied(id, 'Sent to their phone', 2600); announce(`Sent the reminder to ${p.name}'s phone.`); render();
+      return 'async';
+    }
+    const q = S().people.find(x => x.id === p.id);
+    if (q) share(remindOneText(S(), q), `Copied the reminder for ${q.name}.`, id); else render();
+    return 'async';
+  },
   shareSummary(d, el){ share(summaryText(S()), 'Copied the summary.', el.id); return 'async'; },
   shareLink(d, el){ share(friendLink(), 'Copied the link for your friends.', el.id); return 'async'; },
   copyLink(d, el){ copy(friendLink(), 'Copied the link for your friends.', el.id); return 'async'; },
-  copyOwnerLink(d, el){ if (!cur.key) return; copy(location.origin + '/t/' + cur.id + '#k=' + cur.key, 'Copied your owner link.', el.id); return 'async'; },
+  copyOwnerLink(d, el){ if (!cur.key) return; copy(siteOrigin() + '/t/' + cur.id + '#k=' + cur.key, 'Copied your owner link.', el.id); return 'async'; },
   copyNumber(d, el){ const g = S().gcash || {}; if (g.number) copy(g.number, 'Copied the number.', el.id); return 'async'; },
-  pickMe(d){ setMe(cur.id, d.pid); ui.view = 'mine'; ui.mealId = null; history.replaceState(null, '', '#mine'); navTo('fade', 0); },
+  pickMe(d){
+    const T = cur, p = S().people.find(x => x.id === d.pid);
+    setMe(T.id, d.pid); ui.view = 'mine'; ui.mealId = null; history.replaceState(null, '', '#mine'); navTo('fade', 0);
+    if (p) setTimeout(() => pushMove(T, p.id, p.name), 0);
+  },
   notMe(){ setMe(cur.id, ''); ui.mealId = null; copyText = ''; navTo('fade', 0); },
   async install(){ const e = installEvt; if (!e) return 'async'; installEvt = null; try { await e.prompt(); await e.userChoice; } catch (err) {} render(); return 'async'; },
   setTheme(d){ try { if (d.theme) localStorage.setItem('alip-theme', d.theme); else localStorage.removeItem('alip-theme'); } catch (e) {} applyTheme(); },
   installHow(){ ui.installOpen = true; },
   installClose(){ flag('alip-install-closed', true); ui.installOpen = false; },
+  pushOn(){ pushOn(); return 'async'; },
+  pushOff(){ pushOff(); return 'async'; },
+  /* iPhone, not on the home screen yet: open the home-screen steps (even if that card was closed) and go to them. */
+  notifHow(){
+    flag('alip-install-closed', false); ui.installOpen = true; render();
+    const el = document.getElementById('install-card');
+    if (el){ el.scrollIntoView({ block: 'start', behavior: reduced() ? 'auto' : 'smooth' }); el.focus({ preventScroll: true }); }
+    return 'async';
+  },
   openAccount(d){
     acctUi.mode = d.mode === 'signup' ? 'signup' : 'signin';
     history.pushState(null, '', location.pathname + ACCOUNT_HASH); acctPushed = true;
@@ -1637,6 +2089,7 @@ const changes = {
 
 /* ---------- events ---------- */
 app.addEventListener('click', e => {
+  if (swipeTap(e)) return;
   const a = e.target.closest('a[data-link]');
   if (a){ if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return; e.preventDefault(); go(a.getAttribute('href')); return; }
   const el = e.target.closest('[data-act]'); if (!el || el.disabled) return;
@@ -1648,6 +2101,10 @@ app.addEventListener('change', e => {
   const fn = changes[el.dataset.ch]; if (!fn) return;
   fn(el.dataset, el.value, el);
   setTimeout(() => { if (pointerDown) forceRender = true; else render(); }, 0);
+});
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !swOpen) return;
+  const k = swOpen; swClose(); render(); focusId('more-' + k);
 });
 app.addEventListener('keydown', e => {
   if (e.key !== 'Enter' || e.isComposing) return;
@@ -1681,6 +2138,8 @@ const up = () => setTimeout(() => { pointerDown = false; if (forceRender || (nee
 addEventListener('pointerup', up, true); addEventListener('pointercancel', up, true);
 const unstick = () => { if (pointerDown){ pointerDown = false; if (forceRender || needsRender) render(); } };
 document.addEventListener('visibilitychange', unstick); addEventListener('focus', unstick); addEventListener('pageshow', unstick);
+/* Back from the phone's settings: the notifications card shows the permission as it is now. */
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && page === 'trip' && cur && cur.status === 'ok') scheduleRender(); });
 
 /* ---------- offline shell ---------- */
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')){

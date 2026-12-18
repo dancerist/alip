@@ -77,7 +77,7 @@ test('signup creates the account, signs in, and stores the email trimmed and low
   assert.match(r.setCookie[0], COOKIE);
   assert.equal(r.headers.get('cache-control'), 'no-store');
   const me = await main.call('GET', '/api/me', { cookie: r.token });
-  assert.deepEqual(me.json, { user: { email: raw.trim().toLowerCase() }, trips: [] });
+  assert.deepEqual(me.json, { user: { email: raw.trim().toLowerCase() }, trips: [], site: null });
 });
 
 test('signup rejects bad input with a plain reason, and a second signup for the same email is 409', async () => {
@@ -148,7 +148,7 @@ test('logout deletes the session and clears the cookie, and works signed out', a
   assert.equal(r.status, 204);
   assert.deepEqual(r.setCookie, ['alip_s=; Max-Age=0; HttpOnly; SameSite=Lax; Path=/']);
   assert.equal(r.headers.get('cache-control'), 'no-store');
-  assert.deepEqual((await main.call('GET', '/api/me', { cookie: token })).json, { user: null, trips: [] });
+  assert.deepEqual((await main.call('GET', '/api/me', { cookie: token })).json, { user: null, trips: [], site: null });
   const db = openDb(path.join(tmp, 'main'));
   assert.equal(db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE token_hash = ?').get(crypto.createHash('sha256').update(token).digest('hex')).c, 0);
   db.close();
@@ -167,7 +167,7 @@ test('only the sha256 of the session token is stored, and an expired session is 
   assert.equal(Date.parse(row.expires_at) - Date.parse(row.created_at), 15552000 * 1000);
   assert.equal((await main.call('GET', '/api/me', { cookie: token })).json.user !== null, true);
   db.prepare('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(new Date(Date.now() - 1000).toISOString(), tokenHash);
-  assert.deepEqual((await main.call('GET', '/api/me', { cookie: token })).json, { user: null, trips: [] });
+  assert.deepEqual((await main.call('GET', '/api/me', { cookie: token })).json, { user: null, trips: [], site: null });
   assert.equal(db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE token_hash = ?').get(tokenHash).c, 0);
   db.close();
 });
@@ -189,7 +189,7 @@ test('the Cookie header is parsed defensively and the first alip_s wins', async 
 
 test('/api/me lists the account\'s trips newest first and is never cached', async () => {
   const signedOut = await main.call('GET', '/api/me');
-  assert.deepEqual(signedOut.json, { user: null, trips: [] });
+  assert.deepEqual(signedOut.json, { user: null, trips: [], site: null });
   assert.equal(signedOut.headers.get('cache-control'), 'no-store');
   const { token } = await signup();
   const first = await newTrip(main, token);
@@ -460,7 +460,7 @@ test('a database made by the previous version is migrated in place and its trips
 
   db = openDb(dir);
   assert.ok(db.prepare('PRAGMA table_info(trips)').all().some(c => c.name === 'owner_user_id'));
-  assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(x => x.name), ['sessions', 'trips', 'users']);
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(x => x.name), ['meta', 'push_subs', 'sessions', 'trips', 'users']); // meta and push_subs: SPEC5
   db.close();
 
   app = await start({ dataDir: dir }); // starting again on a migrated file changes nothing

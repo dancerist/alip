@@ -10,5 +10,8 @@
   },
   "engines": {
     "node": ">=22.13"
+  },
+  "dependencies": {
+    "web-push": "4.0.0"
   }
 }
